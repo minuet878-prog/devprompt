@@ -123,6 +123,22 @@ export class PromptStore {
     return updated;
   }
 
+  // Rewords an annotation that has not been sent yet. Returns null when it is gone or sent.
+  updatePrompt(id, text) {
+    const prompt = cleanText(text, MAX_PROMPT_LENGTH);
+    if (!prompt) {
+      throw new Error("請輸入想修改的內容");
+    }
+    const items = this.load();
+    const item = items.find((entry) => entry.id === id && (entry.status || "open") === "open");
+    if (!item) {
+      return null;
+    }
+    item.prompt = prompt;
+    this.save(items);
+    return item;
+  }
+
   // Moves the given items to `status`, but only those currently in one of `from`.
   setStatusMany(ids, status, from = STATUSES) {
     const wanted = new Set(ids);

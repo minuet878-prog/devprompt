@@ -5,11 +5,12 @@
 
 ## 核心能力
 
-- **跨瀏覽器／跨裝置／跨框架**：靠反向代理自動注入浮動標註工具，原專案一行程式碼都不用改。
-- **兩用觸發模式**：
-  - **連續標註**：按一次 **「點選標註」** 就能連續點好幾個地方，每存一筆會自動回到可以點下一個；按上方的 **「結束標註」** 或 Esc 離開。
-  - **先存清單**：一次逛完多個頁面標好 3～5 處，再點清單裡的 **「整理並送給 Agent」** 打包一次改。
-  - **直接送給 Agent**：只想改一處時，點 **「直接送給 Agent」** 立即開改，並自動離開標註模式。
+- **跨瀏覽器／跨裝置／跨框架**：靠反向代理自動注入標註工具，原專案一行程式碼都不用改。
+- **點了就寫**：按右下角的「標註」，點畫面上任何地方，寫下想怎麼改。
+  - **加入**：先留著，接著標下一處。標過的地方有編號，點編號可以修改或刪除；全部標完按「送出」。
+  - **直接送出**：只想改這一處時用，馬上開始改。
+  - 點到太小的地方，按「框大一點」。按 Esc 離開。
+- **清單**：看還沒送出、正在改、已完成的標註，也能把沒改到的退回重送。
 - **自動整理成工程 Prompt**：依頁面分組，自動附上裝置與螢幕寬度（手機／電腦）、CSS 選擇器、元件文字、屬性、畫面座標與專案規範提醒。
 - **送出後 AI 自己開始改**：裝好下面的掛鉤後，送出的標註會交給同一個專案資料夾裡、你最後說過話的 Claude Code 對話，不用回去打字。
   - 送出前看得到會送給哪個對話，也可以改選。一批標註只會交給一個對話。
@@ -24,18 +25,29 @@
 
 ---
 
-## 安裝（只需做一次）
+## 裝進專案
+
+在專案的 Claude 對話貼這句話：
+
+> 幫這個專案裝 dev-prompt，照 https://github.com/minuet878-prog/devprompt/blob/main/docs/install.md 做，改檔案前先給我看。
+
+也可以自己在終端機做。第一行只需做一次；第二行會先列出要改的內容，同意才寫入：
 
 ```bash
-cd /Users/huangweizhe/dev-prompt
-npm link
+npm install -g github:minuet878-prog/devprompt
 ```
 
-（若不想全域安裝，直接執行 `node /Users/huangweizhe/dev-prompt/bin/dev-prompt.mjs` 即可。）
+```bash
+dev-prompt init
+```
+
+認得 Django、Vite、Next.js 和已經有 `.claude/launch.json` 的專案。其他專案要自己給啟動指令，見 [安裝說明](docs/install.md)。
 
 ---
 
-## 用在 Claude Desktop 預覽
+## 自己設定 Claude Desktop 預覽
+
+`dev-prompt init` 會做好下面這些，另外在 `CLAUDE.md` 加一段「送出標註就是同意修改」的規則。想自己來，或設定檔裡有註解不能自動改時，照這裡做。
 
 ### 1. 讓預覽自帶標註工具，網址不變
 
@@ -100,6 +112,7 @@ dev-prompt http://127.0.0.1:8000 --project ~/my-site
 ## 常用指令
 
 ```bash
+dev-prompt init --dry-run                                    # 看裝進專案會改什麼
 dev-prompt http://127.0.0.1:8000 --project ~/HearWell        # 啟動預覽
 dev-prompt http://localhost:5173 --agent agy                 # 指定用 Antigravity CLI
 dev-prompt http://localhost:3000 --agent claude              # 指定用 Claude Code CLI

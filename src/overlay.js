@@ -1,4 +1,61 @@
 (() => {
+  // Plain functions, kept apart so the tests can run them without a browser.
+  /* helpers:start */
+  const helpers = {
+    // "「開始」按鈕": what was picked, in words anyone can read.
+    nameOf(tag, text) {
+      const kinds = { button: "按鈕", a: "連結", img: "圖片", svg: "圖示", input: "輸入欄", textarea: "輸入欄", select: "選單", p: "文字", span: "文字", li: "文字", label: "文字" };
+      const kind = /^h[1-6]$/.test(tag) ? "標題" : kinds[tag] || "區塊";
+      const short = String(text || "").replace(/\s+/g, " ").trim();
+      if (!short) {
+        return kind;
+      }
+      return `「${short.length > 12 ? `${short.slice(0, 12)}…` : short}」${kind}`;
+    },
+
+    // Where the small window goes: beside the picked part without covering it, and
+    // never past the edge. A part that fills the view leaves no room beside it, so
+    // the window then opens at the click.
+    placeWindow({ click, rect, size, view }) {
+      const gap = 12;
+      const clamp = (value, length, max) => Math.max(gap, Math.min(value, max - length - gap));
+      const left = clamp(click.x - 40, size.width, view.width);
+      const top = clamp(click.y - 40, size.height, view.height);
+      if (rect.bottom + gap + size.height + gap <= view.height) {
+        return { left, top: Math.max(gap, rect.bottom + gap) };
+      }
+      if (rect.top - gap - size.height >= gap) {
+        return { left, top: Math.min(rect.top, view.height) - gap - size.height };
+      }
+      if (rect.right + gap + size.width + gap <= view.width) {
+        return { left: rect.right + gap, top };
+      }
+      if (rect.left - gap - size.width >= gap) {
+        return { left: rect.left - gap - size.width, top };
+      }
+      return {
+        left: clamp(click.x + gap, size.width, view.width),
+        top: clamp(click.y + gap, size.height, view.height),
+      };
+    },
+
+    // Where the sent annotations stand, in one line; empty when there is nothing to say.
+    progressText(items, jobStatus, hasConversation) {
+      const has = (status) => items.some((item) => item.status === status);
+      if (has("queued")) {
+        return hasConversation ? "排隊中" : "還沒有對話收到，到 Claude 講一句話就會開始";
+      }
+      if (has("processing") && jobStatus === "stopped") {
+        return "AI 停下來了，請看 Claude 的對話";
+      }
+      if (has("processing") && ["handed_off", "running"].includes(jobStatus)) {
+        return "AI 正在改";
+      }
+      return "";
+    },
+  };
+  /* helpers:end */
+
   const scriptEl = document.currentScript;
   if (!scriptEl || document.getElementById("dev-prompt-host")) {
     return;
@@ -8,571 +65,286 @@
   const rootBase = apiBase.replace(/items\/?$/, "");
 
   // The header is what tells our own requests from another site's.
-  function api(url, options = {}) {
-    return fetch(url, {
+  async function api(url, method = "GET", body = undefined) {
+    const res = await fetch(url, {
+      method,
       credentials: "same-origin",
-      ...options,
-      headers: { ...options.headers, "X-Dev-Prompt": "1" },
+      headers: {
+        "X-Dev-Prompt": "1",
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
     });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, data };
   }
+
+  const icon = (path) => `<svg viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
+  const ICONS = {
+    mark: icon('<path d="M4 5h16v11H11l-4 4v-4H4z"/><path d="M12 8v5M9.5 10.5h5"/>'),
+    list: icon('<path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/>'),
+    send: icon('<path d="M21 3 10 14M21 3l-7 18-4-7-7-4z"/>'),
+    phone: icon('<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/>'),
+    close: icon('<path d="m6 9 6 6 6-6"/>'),
+    bigger: icon('<path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/>'),
+    smaller: icon('<path d="M19 11h-6V5M13 11l7-7M5 13h6v6M11 13l-7 7"/>'),
+    pen: icon('<path d="M4 20l1-4L16.5 4.5l3 3L8 19z"/>'),
+    done: icon('<path d="m5 12.5 4.5 4.5L19 7.5"/>'),
+  };
 
   const host = document.createElement("div");
   host.id = "dev-prompt-host";
-  host.setAttribute("data-dev-prompt-ignore", "true");
+  // Inline and important: no rule of the site can restyle or hide the tool.
+  host.style.setProperty("all", "initial", "important");
   const shadow = host.attachShadow({ mode: "open" });
 
   shadow.innerHTML = `
     <style>
-      :host {
-        all: initial;
-        font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", "PingFang TC", sans-serif;
-        font-size: 16px;
-        color: #162235;
-      }
-      * {
-        box-sizing: border-box;
-      }
-      button, textarea {
-        font: inherit;
-      }
-      [hidden] {
-        display: none !important;
-      }
-      .dp-dock {
-        position: fixed;
-        right: 0.75rem;
-        bottom: calc(env(safe-area-inset-bottom, 0px) + 5rem);
-        z-index: 2147483640;
-        display: flex;
-        align-items: center;
-        gap: 0.35rem;
-        padding: 0.3rem;
-        border-radius: 999rem;
-        background: rgba(22, 34, 53, 0.94);
-        box-shadow: 0 0.5rem 1.5rem rgba(0, 0, 0, 0.25);
-        backdrop-filter: blur(8px);
-      }
-      .dp-btn {
-        min-height: 2.5rem;
-        padding: 0.45rem 0.85rem;
-        border: 0;
-        border-radius: 999rem;
-        cursor: pointer;
-        font-size: 0.95rem;
-        font-weight: 600;
-        line-height: 1.2;
-        white-space: nowrap;
-      }
-      .dp-btn-primary {
-        background: #2563eb;
+      :host { --ink: #17171a; --line: rgba(255, 255, 255, 0.1); --hover: #333338; --blue: #2563eb; --keyboard: 0px; --view-top: 0px; }
+      * { box-sizing: border-box; }
+      [hidden] { display: none !important; }
+      .tool {
         color: #ffffff;
+        font: 400 16px/1.45 -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+        letter-spacing: 0.01em;
+        -webkit-font-smoothing: antialiased;
+        -webkit-text-size-adjust: 100%;
+        text-align: left;
       }
-      .dp-btn-success {
-        background: #15803d;
-        color: #ffffff;
+      button, textarea, select { font: inherit; letter-spacing: inherit; color: inherit; }
+      button {
+        margin: 0; padding: 0; border: 0; background: none; cursor: pointer;
+        touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+        transition: transform 0.12s ease-out, background-color 0.14s, opacity 0.14s;
       }
-      .dp-btn-secondary {
-        background: rgba(255, 255, 255, 0.14);
-        color: #ffffff;
+      button:active:not(:disabled) { transform: scale(0.94); }
+      button:disabled { cursor: default; }
+      :focus-visible { outline: 3px solid #7db0ff; outline-offset: 2px; }
+      svg { display: block; width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+
+      .fab, .bar, .pop, .panel, .note {
+        position: fixed; z-index: 2147483640; background: var(--ink); border: 1px solid var(--line);
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), 0 12px 32px -8px rgba(0, 0, 0, 0.45);
       }
-      .dp-btn-ghost {
-        background: transparent;
-        color: rgba(255, 255, 255, 0.82);
-        padding: 0.45rem 0.65rem;
+      .fab, .bar { right: 20px; bottom: calc(env(safe-area-inset-bottom, 0px) + 20px); }
+      .fab { width: 64px; height: 64px; border-radius: 18px; display: grid; place-content: center; justify-items: center; gap: 2px; font-size: 14px; font-weight: 500; line-height: 1.15; }
+      .badge { position: absolute; top: -6px; right: -6px; min-width: 24px; height: 24px; padding: 0 6px; border-radius: 12px; background: var(--blue); color: #ffffff; font-size: 14px; font-weight: 600; line-height: 24px; text-align: center; }
+      .bar { display: flex; gap: 2px; padding: 6px; border-radius: 14px; transform-origin: right center; }
+      .bar.grow { animation: grow 0.16s ease-out; }
+      .bar button { position: relative; width: 62px; min-height: 58px; border-radius: 9px; display: grid; place-content: center; justify-items: center; gap: 3px; color: #d4d4da; font-size: 14px; font-weight: 500; line-height: 1.2; }
+      .bar button:hover:not(:disabled) { background: var(--hover); }
+      .bar button[aria-pressed="true"] { background: var(--blue); color: #ffffff; }
+      .bar button:disabled { opacity: 0.45; }
+      .bar button:active:not(:disabled) svg, .fab:active svg { animation: bump 0.28s ease-out; }
+      .bar button.sent { color: #4ade80; opacity: 1; }
+      .bar button.sent svg { animation: bump 0.4s ease-out; }
+      .bar .badge { top: 0; right: 3px; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 10px; line-height: 20px; }
+
+      .box { position: fixed; z-index: 2147483600; border: 3px solid var(--blue); border-radius: 8px; background: rgba(37, 99, 235, 0.08); pointer-events: none; }
+      .box.moving { transition: left 0.16s ease-out, top 0.16s ease-out, width 0.16s ease-out, height 0.16s ease-out; }
+
+      /* The button is 44px so a finger hits it; the dot drawn inside is smaller. */
+      .pin { position: fixed; z-index: 2147483610; left: 0; top: 0; padding: 6px; }
+      .pin:focus-visible { outline: 0; }
+      .pin:focus-visible em { outline: 3px solid #7db0ff; outline-offset: 2px; }
+      .pin em {
+        display: flex; align-items: center; height: 32px; max-width: 32px; overflow: hidden; font-style: normal;
+        border: 2px solid #ffffff; border-radius: 16px; background: var(--blue); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+        font-size: 15px; font-weight: 500; white-space: nowrap; transition: max-width 0.22s ease-out;
       }
-      .dp-btn-surface {
-        background: #eef2f7;
-        color: #162235;
+      .pin:active:not(:disabled) { transform: none; }
+      .pin.new em { animation: drop 0.34s cubic-bezier(0.3, 1.5, 0.5, 1); }
+      .pin b { flex: none; width: 28px; font-weight: 600; text-align: center; }
+      .pin span { max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
+      .pin i { flex: none; display: flex; gap: 3px; align-items: center; margin: 0 10px 0 8px; padding-left: 8px; border-left: 1px solid rgba(255, 255, 255, 0.4); font-style: normal; }
+      .pin i svg { width: 16px; height: 16px; }
+      .pin:disabled em { background: #5b6270; }
+      .pin.show, .pin:focus-visible { z-index: 2147483611; }
+      .pin.show em, .pin:focus-visible em { max-width: 260px; }
+      @media (hover: hover) { .pin:hover:not(:disabled) { z-index: 2147483611; } .pin:hover:not(:disabled) em { max-width: 260px; } }
+
+      .pop {
+        width: 340px; padding: 16px; border-radius: 26px; background: rgba(30, 30, 33, 0.92);
+        -webkit-backdrop-filter: blur(22px) saturate(1.6); backdrop-filter: blur(22px) saturate(1.6); animation: pop 0.14s ease-out;
       }
-      .dp-btn-danger {
-        background: #fee2e2;
-        color: #991b1b;
+      .pop-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+      .pop-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c4c4cc; font-size: 15px; font-weight: 500; }
+      .pop-size { flex: none; display: flex; margin-right: -8px; }
+      .pop-size button { display: flex; gap: 4px; align-items: center; min-height: 44px; margin: -6px 0; padding: 0 8px; border-radius: 22px; color: #dcdce2; font-size: 15px; font-weight: 500; white-space: nowrap; }
+      .pop-size svg { width: 18px; height: 18px; }
+      textarea { display: block; width: 100%; height: 88px; padding: 10px 12px; border: 0; border-radius: 16px; background: rgba(255, 255, 255, 0.1); font-size: 17px; line-height: 1.45; resize: none; }
+      textarea::placeholder { color: #c9c9d0; opacity: 1; }
+      textarea:focus-visible { outline: 2px solid #7db0ff; outline-offset: 0; }
+      .row { display: flex; align-items: center; gap: 4px; margin-top: 12px; }
+      .btn { min-height: 44px; padding: 0 16px; border-radius: 22px; color: #e6e6ea; font-size: 16px; font-weight: 500; white-space: nowrap; }
+      .btn:hover, .pop-size button:hover { background: rgba(255, 255, 255, 0.12); }
+      .btn.main { padding: 0 22px; background: var(--blue); color: #ffffff; font-weight: 600; }
+      .btn.main:hover { background: #3b74f2; }
+      .push { margin-right: auto; }
+      .error { margin: 10px 0 0; color: #fca5a5; font-size: 15px; }
+
+      .panel { right: 20px; bottom: calc(env(safe-area-inset-bottom, 0px) + 100px); width: 360px; max-height: min(60vh, 560px); overflow: auto; overscroll-behavior: contain; padding: 8px 14px; border-radius: 14px; animation: pop 0.14s ease-out; }
+      .item { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
+      .item:last-child { border-bottom: 0; }
+      .item-main { flex: 1; display: flex; gap: 12px; align-items: center; min-width: 0; min-height: 60px; margin: 2px -8px; padding: 8px; border-radius: 10px; text-align: left; font-weight: 500; }
+      button.item-main:hover { background: var(--hover); }
+      .item-main > b { flex: none; width: 28px; height: 28px; border-radius: 14px; background: var(--blue); font-size: 15px; font-weight: 600; line-height: 28px; text-align: center; }
+      .item-main.busy > b { background: #5b6270; }
+      .item-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+      .item-text small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #aeaeb7; font-size: 15px; font-weight: 400; }
+      .act { flex: none; display: flex; gap: 4px; align-items: center; color: #9dbdff; font-size: 15px; font-weight: 500; }
+      .act svg { width: 18px; height: 18px; }
+      button.act { min-height: 44px; padding: 0 10px; border-radius: 9px; }
+      button.act:hover { background: var(--hover); }
+      .quiet { margin: 14px 0; color: #c4c4cc; }
+      .to { display: flex; align-items: center; gap: 4px; padding: 6px 0; border-bottom: 1px solid var(--line); color: #c4c4cc; font-size: 15px; white-space: nowrap; }
+      .to select { flex: 1; min-width: 0; min-height: 44px; padding: 0 8px; border: 0; border-radius: 9px; background: var(--ink); color: #ffffff; font-weight: 500; text-overflow: ellipsis; }
+      details { border-top: 1px solid var(--line); }
+      summary { min-height: 44px; line-height: 44px; color: #c4c4cc; font-size: 15px; cursor: pointer; }
+      details p { margin: 0 0 10px; color: #aeaeb7; font-size: 15px; overflow-wrap: anywhere; }
+      .foot { display: flex; justify-content: flex-end; border-top: 1px solid var(--line); }
+
+      .note { left: 50%; bottom: calc(env(safe-area-inset-bottom, 0px) + 104px); transform: translateX(-50%); max-width: calc(100vw - 24px); min-height: 48px; padding: 11px 20px; border-radius: 12px; font-weight: 500; text-align: center; }
+      button.note { width: max-content; background: #15803d; font-weight: 600; }
+      button.note:active:not(:disabled) { transform: translateX(-50%) scale(0.96); }
+
+      .phone { left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(340px, calc(100vw - 24px)); }
+      .phone-title { font-weight: 600; }
+      .qr { width: 100%; height: auto; border-radius: 16px; background: #ffffff; stroke: none; }
+      .qr path { fill: #000000; }
+      .phone p { margin: 12px 0 0; text-align: center; }
+
+      @media (max-width: 640px) {
+        .fab, .bar { right: 12px; bottom: calc(env(safe-area-inset-bottom, 0px) + 12px); }
+        .pop:not(.phone) { left: 8px !important; right: 8px; top: auto !important; bottom: calc(env(safe-area-inset-bottom, 0px) + 8px + var(--keyboard)); width: auto; animation: rise 0.18s ease-out; }
+        .pop.on-top:not(.phone) { top: calc(env(safe-area-inset-top, 0px) + 8px + var(--view-top)) !important; bottom: auto; animation: pop 0.14s ease-out; }
+        .panel { left: 8px; right: 8px; bottom: calc(env(safe-area-inset-bottom, 0px) + 92px); width: auto; }
+        .note { bottom: calc(env(safe-area-inset-bottom, 0px) + 96px); }
       }
-      .dp-btn:disabled {
-        opacity: 0.55;
-        cursor: not-allowed;
-      }
-      .dp-pill-min {
-        position: fixed;
-        right: 0.75rem;
-        bottom: calc(env(safe-area-inset-bottom, 0px) + 5rem);
-        z-index: 2147483640;
-        width: 2.75rem;
-        height: 2.75rem;
-        border: 0;
-        border-radius: 999rem;
-        background: rgba(22, 34, 53, 0.86);
-        color: #ffffff;
-        font-size: 0.9rem;
-        font-weight: 700;
-        cursor: pointer;
-        box-shadow: 0 0.35rem 1rem rgba(0, 0, 0, 0.25);
-      }
-      .dp-banner {
-        position: fixed;
-        top: calc(env(safe-area-inset-top, 0px) + 0.75rem);
-        left: 50%;
-        transform: translateX(-50%);
-        z-index: 2147483642;
-        width: min(calc(100vw - 1.5rem), 32rem);
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 0.75rem;
-        padding: 0.65rem 0.9rem;
-        border-radius: 0.9rem;
-        background: #1f4e8c;
-        color: #ffffff;
-        box-shadow: 0 0.5rem 1.5rem rgba(0, 0, 0, 0.28);
-      }
-      .dp-banner-text {
-        font-size: 0.95rem;
-        line-height: 1.35;
-      }
-      .dp-highlight {
-        position: fixed;
-        z-index: 2147483639;
-        pointer-events: none;
-        border: 2px solid #2563eb;
-        background: rgba(37, 99, 235, 0.14);
-        border-radius: 0.35rem;
-      }
-      .dp-highlight-label {
-        position: absolute;
-        left: 0;
-        bottom: 100%;
-        margin-bottom: 0.25rem;
-        max-width: min(85vw, 24rem);
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        padding: 0.15rem 0.45rem;
-        border-radius: 0.35rem;
-        background: #1f4e8c;
-        color: #ffffff;
-        font-size: 0.85rem;
-      }
-      .dp-sheet-wrap, .dp-drawer-wrap {
-        position: fixed;
-        inset: 0;
-        z-index: 2147483645;
-        display: flex;
-        align-items: flex-end;
-        justify-content: center;
-        background: rgba(15, 23, 42, 0.45);
-        padding: 0.75rem;
-        padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 0.75rem);
-      }
-      .dp-sheet, .dp-drawer {
-        width: min(100%, 34rem);
-        max-height: 85dvh;
-        overflow-y: auto;
-        border-radius: 1.1rem;
-        background: #ffffff;
-        padding: 1rem;
-        box-shadow: 0 1rem 2.5rem rgba(0, 0, 0, 0.28);
-        display: flex;
-        flex-direction: column;
-        gap: 0.75rem;
-      }
-      .dp-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 0.5rem;
-        flex-wrap: wrap;
-      }
-      .dp-actions {
-        display: flex;
-        align-items: center;
-        gap: 0.4rem;
-        flex-wrap: wrap;
-      }
-      .dp-title {
-        margin: 0;
-        font-size: 1.1rem;
-        font-weight: 700;
-      }
-      .dp-target-box {
-        padding: 0.65rem 0.75rem;
-        border-radius: 0.65rem;
-        background: #f1f5f9;
-        border: 1px solid #cbd5e1;
-        display: flex;
-        flex-direction: column;
-        gap: 0.3rem;
-      }
-      .dp-target-meta {
-        font-size: 0.9rem;
-        color: #334155;
-        word-break: break-word;
-      }
-      .dp-target-selector {
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 0.85rem;
-        color: #475569;
-        word-break: break-all;
-      }
-      .dp-textarea {
-        width: 100%;
-        min-height: 5.5rem;
-        padding: 0.75rem;
-        border: 1.5px solid #94a3b8;
-        border-radius: 0.7rem;
-        font-size: 1rem;
-        line-height: 1.45;
-        color: #0f172a;
-        resize: vertical;
-      }
-      .dp-textarea:focus {
-        outline: 2px solid #2563eb;
-        outline-offset: 1px;
-        border-color: #2563eb;
-      }
-      .dp-error {
-        margin: 0;
-        color: #b91c1c;
-        font-size: 0.95rem;
-      }
-      .dp-status-card {
-        padding: 0.75rem;
-        border-radius: 0.75rem;
-        display: flex;
-        flex-direction: column;
-        gap: 0.45rem;
-        font-size: 0.95rem;
-      }
-      .dp-status-running {
-        background: #eff6ff;
-        border: 1px solid #93c5fd;
-        color: #1e3a8a;
-      }
-      .dp-status-done {
-        background: #f0fdf4;
-        border: 1px solid #86efac;
-        color: #14532d;
-      }
-      .dp-status-error {
-        background: #fef2f2;
-        border: 1px solid #fca5a5;
-        color: #991b1b;
-      }
-      .dp-status-summary {
-        margin: 0;
-        white-space: pre-wrap;
-        word-break: break-word;
-        font-size: 0.9rem;
-      }
-      .dp-list {
-        display: flex;
-        flex-direction: column;
-        gap: 0.65rem;
-      }
-      .dp-item {
-        padding: 0.75rem;
-        border: 1px solid #cbd5e1;
-        border-radius: 0.75rem;
-        background: #f8fafc;
-        display: flex;
-        flex-direction: column;
-        gap: 0.4rem;
-      }
-      .dp-badge {
-        display: inline-block;
-        padding: 0.15rem 0.55rem;
-        border-radius: 999rem;
-        font-size: 0.85rem;
-        font-weight: 600;
-      }
-      .dp-badge-open {
-        background: #dbeafe;
-        color: #1e40af;
-      }
-      .dp-badge-done {
-        background: #dcfce7;
-        color: #166534;
-      }
-      .dp-badge-processing {
-        background: #fef3c7;
-        color: #92400e;
-      }
-      .dp-section-title {
-        margin: 0.5rem 0 0;
-        padding-top: 0.5rem;
-        border-top: 1px solid #cbd5e1;
-        font-size: 1rem;
-        font-weight: 700;
-        color: #92400e;
-      }
-      .dp-prompt-text {
-        margin: 0;
-        font-size: 1rem;
-        color: #0f172a;
-        white-space: pre-wrap;
-        word-break: break-word;
-      }
-      .dp-resolution {
-        margin: 0;
-        font-size: 0.9rem;
-        color: #166534;
-      }
-      .dp-done {
-        margin-top: 0.35rem;
-        padding-top: 0.3rem;
-        border-top: 1px solid #cbd5e1;
-      }
-      .dp-done > summary {
-        min-height: 2.75rem;
-        display: flex;
-        align-items: center;
-        gap: 0.4rem;
-        cursor: pointer;
-        font-weight: 700;
-        color: #166534;
-        list-style: none;
-      }
-      .dp-done > summary::-webkit-details-marker {
-        display: none;
-      }
-      .dp-done > summary::before {
-        content: "▸";
-      }
-      .dp-done[open] > summary::before {
-        content: "▾";
-      }
-      .dp-done > .dp-item {
-        margin-top: 0.65rem;
-      }
-      .dp-empty {
-        margin: 0.5rem 0;
-        color: #475569;
-        font-size: 0.95rem;
-      }
-      .dp-toast {
-        position: fixed;
-        left: 50%;
-        bottom: calc(env(safe-area-inset-bottom, 0px) + 8.75rem);
-        transform: translateX(-50%);
-        z-index: 2147483646;
-        max-width: min(calc(100vw - 1.5rem), 28rem);
-        padding: 0.65rem 1rem;
-        border-radius: 0.75rem;
-        background: #166534;
-        color: #ffffff;
-        font-size: 0.95rem;
-        text-align: center;
-        box-shadow: 0 0.5rem 1.25rem rgba(0, 0, 0, 0.25);
-      }
-      .dp-btn-on {
-        background: #2563eb;
-        color: #ffffff;
-      }
-      .dp-note {
-        position: fixed;
-        left: 50%;
-        bottom: calc(env(safe-area-inset-bottom, 0px) + 8.75rem);
-        transform: translateX(-50%);
-        z-index: 2147483639;
-        max-width: calc(100vw - 1.5rem);
-        padding: 0.65rem 1.1rem;
-        border: 0;
-        border-radius: 0.75rem;
-        background: #162235;
-        color: #ffffff;
-        font-size: 1rem;
-        line-height: 1.4;
-        text-align: center;
-        box-shadow: 0 0.5rem 1.25rem rgba(0, 0, 0, 0.25);
-      }
-      button.dp-note {
-        min-height: 2.75rem;
-        background: #166534;
-        font-weight: 600;
-        cursor: pointer;
-      }
-      .dp-send-to {
-        display: flex;
-        align-items: center;
-        gap: 0.25rem;
-        margin: 0.65rem 0;
-        font-size: 0.95rem;
-      }
-      .dp-send-to select {
-        flex: 1;
-        min-width: 0;
-        min-height: 2.5rem;
-        padding: 0.25rem 0.5rem;
-        border: 1px solid #cbd5e1;
-        border-radius: 0.5rem;
-        background: #ffffff;
-        color: inherit;
-        font: inherit;
-        text-overflow: ellipsis;
-      }
-      .dp-qr {
-        display: block;
-        width: min(16rem, 70vw);
-        height: auto;
-        margin: 0.75rem auto;
-        background: #ffffff;
-      }
-      .dp-phone-text {
-        margin: 0.75rem 0;
-        text-align: center;
-      }
+      @keyframes grow { from { opacity: 0; transform: scale(0.7, 0.9); } }
+      @keyframes pop { from { opacity: 0; scale: 0.94; } }
+      @keyframes rise { from { opacity: 0; translate: 0 40px; } }
+      @keyframes drop { from { opacity: 0; scale: 0.2; } }
+      @keyframes bump { 40% { transform: scale(1.28); } 70% { transform: scale(0.94); } }
+      @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
     </style>
 
-    <div class="dp-highlight" hidden>
-      <div class="dp-highlight-label"></div>
-    </div>
+    <div class="tool">
+      <div class="box" data-el="box" hidden></div>
+      <div data-el="pins"></div>
 
-    <div class="dp-banner" hidden role="status">
-      <span class="dp-banner-text">點選畫面上想改的地方，可以連續點好幾個（可正常滑動）</span>
-      <button type="button" class="dp-btn dp-btn-secondary" data-action="cancel-pick">結束標註</button>
-    </div>
+      <button type="button" class="fab" data-el="fab" data-action="open">${ICONS.mark}標註<span class="badge" data-el="fabCount" hidden></span></button>
+      <div class="bar" data-el="bar" role="toolbar" aria-label="標註" hidden>
+        <button type="button" data-el="pickBtn" data-action="pick" aria-pressed="false">${ICONS.mark}標註</button>
+        <button type="button" data-el="listBtn" data-action="list" aria-pressed="false">${ICONS.list}清單<span class="badge" data-el="listCount" hidden></span></button>
+        <button type="button" data-el="sendBtn" data-action="send"></button>
+        <button type="button" data-el="phoneBtn" data-action="phone" aria-pressed="false" hidden>${ICONS.phone}手機</button>
+        <button type="button" data-action="close">${ICONS.close}收起</button>
+      </div>
 
-    <div class="dp-dock" aria-label="dev-prompt 開發標註工具">
-      <button type="button" class="dp-btn dp-btn-primary" data-action="start-pick">點選標註</button>
-      <button type="button" class="dp-btn dp-btn-secondary" data-action="open-drawer">清單 (<span data-count>0</span>)</button>
-      <button type="button" class="dp-btn dp-btn-secondary" data-action="open-phone" hidden>手機</button>
-      <button type="button" class="dp-btn dp-btn-ghost" data-action="minimize" aria-label="暫時收合">收合</button>
-    </div>
-
-    <button type="button" class="dp-pill-min" hidden data-action="restore" aria-label="展開開發標註工具">標</button>
-
-    <div class="dp-sheet-wrap" hidden>
-      <div class="dp-sheet" role="dialog" aria-modal="true" aria-label="新增畫面修改標註">
-        <div class="dp-row">
-          <h2 class="dp-title">新增修改標註</h2>
-          <button type="button" class="dp-btn dp-btn-surface" data-action="select-parent">改選上一層 ↑</button>
-        </div>
-        <div class="dp-target-box">
-          <div class="dp-target-meta" data-target-meta></div>
-          <div class="dp-target-selector" data-target-selector></div>
-        </div>
-        <textarea class="dp-textarea" data-prompt-input placeholder="輸入想怎麼改（例如：這顆按鈕字太小、跟上面間距拉開一點）"></textarea>
-        <p class="dp-error" data-sheet-error hidden></p>
-        <label class="dp-send-to" data-send-to hidden>送給：<select></select></label>
-        <div class="dp-row">
-          <button type="button" class="dp-btn dp-btn-surface" data-action="close-sheet">取消</button>
-          <div class="dp-actions">
-            <button type="button" class="dp-btn dp-btn-surface" data-action="save-only">先存清單</button>
-            <button type="button" class="dp-btn dp-btn-primary" data-action="save-and-send">直接送給 Agent</button>
+      <div class="pop" data-el="pop" role="dialog" aria-labelledby="pop-name" hidden>
+        <div class="pop-top">
+          <div class="pop-name" id="pop-name" data-el="popName"></div>
+          <div class="pop-size">
+            <button type="button" data-el="smaller" data-action="smaller">${ICONS.smaller}框小一點</button>
+            <button type="button" data-el="bigger" data-action="bigger">${ICONS.bigger}框大一點</button>
           </div>
         </div>
-      </div>
-    </div>
-
-    <div class="dp-drawer-wrap" hidden>
-      <div class="dp-drawer" role="dialog" aria-modal="true" aria-label="已收集的修改標註">
-        <div class="dp-row">
-          <h2 class="dp-title">修改標註清單</h2>
-          <button type="button" class="dp-btn dp-btn-surface" data-action="close-drawer">關閉</button>
+        <textarea data-el="input" maxlength="2000" placeholder="想怎麼改？" aria-label="想怎麼改？"></textarea>
+        <p class="error" data-el="popError" role="alert" hidden></p>
+        <div class="row" data-el="newRow">
+          <button type="button" class="btn push" data-action="cancel">取消</button>
+          <button type="button" class="btn" data-action="send-now">直接送出</button>
+          <button type="button" class="btn main" data-action="add">加入</button>
         </div>
-        <div class="dp-status-card" data-status-card hidden></div>
-        <label class="dp-send-to" data-send-to hidden>送給：<select></select></label>
-        <div class="dp-row">
-          <button type="button" class="dp-btn dp-btn-primary" data-action="dispatch-all">整理並送給 Agent</button>
-          <div class="dp-actions">
-            <button type="button" class="dp-btn dp-btn-surface" data-action="copy-prompt">複製 Prompt</button>
-            <button type="button" class="dp-btn dp-btn-danger" data-action="clear-all">清空</button>
-          </div>
-        </div>
-        <div class="dp-list" data-list></div>
-      </div>
-    </div>
-
-    <div class="dp-sheet-wrap" data-phone-wrap hidden>
-      <div class="dp-sheet" role="dialog" aria-modal="true" aria-label="用手機掃描">
-        <div class="dp-row">
-          <h2 class="dp-title">用手機掃描</h2>
-          <button type="button" class="dp-btn dp-btn-surface" data-action="hide-phone">關閉</button>
-        </div>
-        <svg class="dp-qr" role="img" aria-label="條碼"><path fill="#000000"></path></svg>
-        <p class="dp-phone-text" data-phone-text role="status"></p>
-        <div class="dp-row">
-          <button type="button" class="dp-btn dp-btn-surface" data-action="close-phone">關閉手機連線</button>
+        <div class="row" data-el="editRow">
+          <button type="button" class="btn push" data-action="delete">刪除</button>
+          <button type="button" class="btn" data-action="cancel">取消</button>
+          <button type="button" class="btn main" data-action="save">改好</button>
         </div>
       </div>
-    </div>
 
-    <div class="dp-note" data-note hidden role="status"></div>
-    <button type="button" class="dp-note" data-action="reload" hidden>改好了，按這裡看新畫面</button>
-    <div class="dp-toast" hidden role="status"></div>
+      <div class="panel" data-el="panel" role="region" aria-label="清單" hidden>
+        <label class="to" data-el="sendTo">送給：<select data-el="sendToSelect"></select></label>
+        <p class="error" data-el="jobError" hidden></p>
+        <div data-el="list"></div>
+        <details data-el="doneBox"><summary data-el="doneTitle"></summary><div data-el="doneList"></div></details>
+        <div class="foot" data-el="foot">
+          <button type="button" class="act" data-el="copyBtn" data-action="copy">複製</button>
+          <button type="button" class="act" data-el="clearBtn" data-action="clear">清空</button>
+        </div>
+      </div>
+
+      <div class="pop phone" data-el="phone" role="dialog" aria-label="用手機掃描" hidden>
+        <div class="pop-top"><div class="phone-title">用手機掃描</div><button type="button" class="btn" data-action="hide-phone">關閉</button></div>
+        <svg class="qr" data-el="qr" role="img" aria-label="條碼"><path></path></svg>
+        <p data-el="phoneText" role="status"></p>
+        <div class="row"><button type="button" class="btn push" data-el="closePhone" data-action="close-phone">關閉手機連線</button></div>
+      </div>
+
+      <div class="note" data-el="note" role="status" hidden></div>
+      <button type="button" class="note" data-el="reload" data-action="reload" hidden>改好了，按這裡看新畫面</button>
+    </div>
   `;
+  // Beside <body>, so a site that moves or clips its body does not move the tool.
+  document.documentElement.appendChild(host);
 
-  document.body.appendChild(host);
+  const el = {};
+  for (const node of shadow.querySelectorAll("[data-el]")) {
+    el[node.dataset.el] = node;
+  }
 
-  const dock = shadow.querySelector(".dp-dock");
-  const minPill = shadow.querySelector(".dp-pill-min");
-  const banner = shadow.querySelector(".dp-banner");
-  const highlight = shadow.querySelector(".dp-highlight");
-  const highlightLabel = shadow.querySelector(".dp-highlight-label");
-  const sheetWrap = shadow.querySelector(".dp-sheet-wrap");
-  const drawerWrap = shadow.querySelector(".dp-drawer-wrap");
-  const targetMeta = shadow.querySelector("[data-target-meta]");
-  const targetSelectorEl = shadow.querySelector("[data-target-selector]");
-  const promptInput = shadow.querySelector("[data-prompt-input]");
-  const sheetError = shadow.querySelector("[data-sheet-error]");
-  const saveOnlyBtn = shadow.querySelector('[data-action="save-only"]');
-  const saveSendBtn = shadow.querySelector('[data-action="save-and-send"]');
-  const dispatchAllBtn = shadow.querySelector('[data-action="dispatch-all"]');
-  const statusCard = shadow.querySelector("[data-status-card]");
-  const parentBtn = shadow.querySelector('[data-action="select-parent"]');
-  const countEl = shadow.querySelector("[data-count]");
-  const listEl = shadow.querySelector("[data-list]");
-  const toastEl = shadow.querySelector(".dp-toast");
-  const noteEl = shadow.querySelector("[data-note]");
-  const reloadNote = shadow.querySelector('[data-action="reload"]');
-  const sendToEls = [...shadow.querySelectorAll("[data-send-to]")];
-  const phoneBtn = shadow.querySelector('[data-action="open-phone"]');
-  const phoneWrap = shadow.querySelector("[data-phone-wrap]");
-  const phoneQr = shadow.querySelector(".dp-qr");
-  const phoneText = shadow.querySelector("[data-phone-text]");
-  const closePhoneBtn = shadow.querySelector('[data-action="close-phone"]');
-
-  let picking = false;
-  // On from 點選標註 until 結束標註, Esc or a direct send: each saved or cancelled note
-  // goes back to picking.
-  let annotating = false;
-  let selectedEl = null;
   let items = [];
-  let doneOpen = false;
-  let dispatchInfo = { job: { status: "idle" }, dispatch_mode: "auto", has_waiter: false };
+  let job = { status: "idle" };
   let conversations = [];
   let targetId = null;
   // Set once the person picks a conversation themselves; until then the server decides.
   let chosenId = null;
   // Something sent earlier has been finished since this page was loaded.
   let finished = false;
+
+  let open = false;
+  let picking = false;
+  let listOpen = false;
+  // The small window: which part it is about, and the annotation when changing one.
+  let picked = null;
+  let editing = null;
+  let smallerParts = [];
+  let clickAt = { x: 0, y: 0 };
+  let busy = false;
+
+  let toast = "";
   let toastTimer = null;
   let pollTimer = null;
+  let sentTimer = null;
+  let clearTimer = null;
 
-  function showToast(message) {
-    toastEl.textContent = message;
-    toastEl.hidden = false;
-    clearTimeout(toastTimer);
-    renderNote();
-    toastTimer = setTimeout(() => {
-      toastEl.hidden = true;
-      renderNote();
-    }, 3200);
-  }
+  const pageUrl = () => `${window.location.pathname}${window.location.search}`;
+  const isSmallScreen = () => window.innerWidth <= 640;
+  const isWriting = () => !el.pop.hidden;
+  const activeItems = () => items.filter((item) => item.status !== "done");
+  const openItems = () => items.filter((item) => item.status === "open");
+
+  /* ---------- what was picked ---------- */
 
   function escapeIdent(value) {
-    if (window.CSS && typeof window.CSS.escape === "function") {
-      return window.CSS.escape(value);
-    }
-    return String(value).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
+    return window.CSS && typeof window.CSS.escape === "function"
+      ? window.CSS.escape(value)
+      : String(value).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
   }
 
-  function buildSelector(el) {
-    if (!el || el.nodeType !== 1) {
-      return "";
+  function findBySelector(selector) {
+    try {
+      return selector ? document.querySelector(selector) : null;
+    } catch {
+      return null;
     }
+  }
+
+  function buildSelector(target) {
     const parts = [];
-    let node = el;
-    while (node && node.nodeType === 1 && node !== document.body && node !== document.documentElement) {
+    let node = target;
+    while (node && node !== document.body && node !== document.documentElement) {
       if (node.id) {
         parts.unshift(`#${escapeIdent(node.id)}`);
         break;
@@ -580,301 +352,492 @@
       let part = node.tagName.toLowerCase();
       const classes = Array.from(node.classList || []).filter(Boolean).slice(0, 3);
       if (classes.length) {
-        part += "." + classes.map(escapeIdent).join(".");
+        part += `.${classes.map(escapeIdent).join(".")}`;
       }
-      const parent = node.parentElement;
-      if (parent) {
-        const sameTag = Array.from(parent.children).filter((child) => child.tagName === node.tagName);
-        if (sameTag.length > 1) {
-          part += `:nth-of-type(${sameTag.indexOf(node) + 1})`;
-        }
+      const sameTag = node.parentElement
+        ? Array.from(node.parentElement.children).filter((child) => child.tagName === node.tagName)
+        : [];
+      if (sameTag.length > 1) {
+        part += `:nth-of-type(${sameTag.indexOf(node) + 1})`;
       }
       parts.unshift(part);
-      if (parts.length >= 5) {
+      // Long enough to read, and leading back to this very part.
+      if (parts.length >= 5 && findBySelector(parts.join(" > ")) === target) {
         break;
       }
-      node = parent;
+      node = node.parentElement;
     }
     return parts.join(" > ");
   }
 
-  function describeElement(el) {
-    const tag = el.tagName.toLowerCase();
-    const text = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120);
-    const attrs = [];
-    for (const name of ["aria-label", "name", "href", "type", "role", "data-testid"]) {
-      const val = el.getAttribute(name);
-      if (val) {
-        attrs.push(`${name}=${val.slice(0, 60)}`);
+  function describe(target) {
+    const attributes = [];
+    for (const name of ["aria-label", "alt", "name", "href", "type", "role", "data-testid"]) {
+      const value = target.getAttribute(name);
+      if (value) {
+        attributes.push(`${name}=${value.slice(0, 60)}`);
       }
     }
+    const text = target.innerText || target.textContent || "";
     return {
-      tag,
-      text,
-      attributes: attrs.join(" | "),
-      selector: buildSelector(el),
+      tag: target.tagName.toLowerCase(),
+      text: text.replace(/\s+/g, " ").trim().slice(0, 120),
+      label: target.getAttribute("aria-label") || target.getAttribute("alt") || "",
+      attributes: attributes.join(" | "),
+      selector: buildSelector(target),
     };
   }
 
-  function positionHighlight(el) {
-    if (!el || !el.getBoundingClientRect) {
-      highlight.hidden = true;
+  // A line inside an icon means nothing by itself; take the icon.
+  const wholePart = (target) => target.closest("svg") || target;
+
+  const canGrow = () =>
+    Boolean(picked?.parentElement) && ![document.body, document.documentElement].includes(picked.parentElement);
+
+  /* ---------- drawing ---------- */
+
+  function setText(node, text) {
+    if (node.textContent !== text) {
+      node.textContent = text;
+    }
+  }
+
+  function moveBox(target) {
+    const rect = target?.getBoundingClientRect();
+    el.box.hidden = !rect || (!rect.width && !rect.height);
+    if (el.box.hidden) {
       return;
     }
-    const rect = el.getBoundingClientRect();
-    highlight.style.top = `${Math.max(0, rect.top)}px`;
-    highlight.style.left = `${Math.max(0, rect.left)}px`;
-    highlight.style.width = `${Math.max(4, rect.width)}px`;
-    highlight.style.height = `${Math.max(4, rect.height)}px`;
-    const info = describeElement(el);
-    highlightLabel.textContent = info.text ? `<${info.tag}> ${info.text.slice(0, 36)}` : `<${info.tag}>`;
-    highlight.hidden = false;
+    Object.assign(el.box.style, {
+      left: `${rect.left - 5}px`,
+      top: `${rect.top - 5}px`,
+      width: `${rect.width + 10}px`,
+      height: `${rect.height + 10}px`,
+    });
   }
 
-  function isOwnNode(target) {
-    return target === host || (target instanceof Node && host.contains(target));
-  }
-
-  function stopPicking() {
-    picking = false;
-    banner.hidden = true;
-    document.removeEventListener("pointermove", onPointerMove, true);
-    document.removeEventListener("click", onPickClick, true);
-    document.removeEventListener("keydown", onKeyDown, true);
-  }
-
-  function endAnnotating() {
-    annotating = false;
-    stopPicking();
-    highlight.hidden = true;
-    dock.hidden = false;
-  }
-
-  function startPicking() {
-    annotating = true;
-    picking = true;
-    dock.hidden = true;
-    minPill.hidden = true;
-    drawerWrap.hidden = true;
-    sheetWrap.hidden = true;
-    banner.hidden = false;
-    highlight.hidden = true;
-    document.addEventListener("pointermove", onPointerMove, true);
-    document.addEventListener("click", onPickClick, true);
-    document.addEventListener("keydown", onKeyDown, true);
-  }
-
-  function onPointerMove(event) {
-    if (!picking || event.pointerType !== "mouse") {
+  function placePop() {
+    if (isSmallScreen()) {
       return;
     }
-    if (isOwnNode(event.target) || !(event.target instanceof Element)) {
-      return;
-    }
-    positionHighlight(event.target);
+    const at = helpers.placeWindow({
+      click: clickAt,
+      rect: picked
+        ? picked.getBoundingClientRect()
+        : { left: clickAt.x, right: clickAt.x, top: clickAt.y, bottom: clickAt.y },
+      size: { width: el.pop.offsetWidth, height: el.pop.offsetHeight },
+      view: { width: window.innerWidth, height: window.innerHeight },
+    });
+    el.pop.style.left = `${at.left}px`;
+    el.pop.style.top = `${at.top}px`;
   }
 
-  function onPickClick(event) {
-    if (!picking || isOwnNode(event.target)) {
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    event.stopImmediatePropagation();
-    // Stop first: stopPicking drops the Esc listener that openSheet adds.
-    stopPicking();
-    if (event.target instanceof Element) {
-      openSheet(event.target);
-    }
+  const pinNodes = new Map();
+
+  function makePin(item) {
+    const node = document.createElement("button");
+    node.type = "button";
+    node.className = "pin new show";
+    node.dataset.action = "edit";
+    node.dataset.id = item.id;
+    node.innerHTML = `<em><b></b><span></span><i>${ICONS.pen}修改</i></em>`;
+    setTimeout(() => node.classList.remove("new", "show"), 2800);
+    return node;
   }
 
-  function onKeyDown(event) {
-    if (event.key === "Escape") {
-      if (picking) {
-        endAnnotating();
-      } else if (!phoneWrap.hidden) {
-        hidePhonePanel();
-      } else if (!sheetWrap.hidden) {
-        closeSheet();
-      } else if (!drawerWrap.hidden) {
-        drawerWrap.hidden = true;
+  function drawPins() {
+    const shown = new Set();
+    if (open && !isWriting()) {
+      activeItems().forEach((item, index) => {
+        const target = item.url === pageUrl() ? findBySelector(item.selector) : null;
+        const rect = target?.getBoundingClientRect();
+        if (!rect || (!rect.width && !rect.height)) {
+          return;
+        }
+        shown.add(item.id);
+        let node = pinNodes.get(item.id);
+        if (!node) {
+          node = makePin(item);
+          if (!item.isNew) {
+            node.classList.remove("new", "show");
+          }
+          pinNodes.set(item.id, node);
+          el.pins.appendChild(node);
+        }
+        setText(node.querySelector("b"), String(index + 1));
+        setText(node.querySelector("span"), item.prompt);
+        node.disabled = item.status !== "open";
+        node.setAttribute("aria-label", `${index + 1} ${item.prompt} 修改`);
+        // The label opens towards the side that has room for it.
+        const x = Math.max(18, Math.min(rect.right, window.innerWidth - 18));
+        const openLeft = x + 250 > window.innerWidth;
+        node.style.left = openLeft ? "auto" : `${x - 22}px`;
+        node.style.right = openLeft ? `${document.documentElement.clientWidth - x - 22}px` : "auto";
+        node.style.top = `${rect.top - 22 + (rect.top < 18 && rect.bottom > 18 ? 18 - rect.top : 0)}px`;
+      });
+    }
+    for (const [id, node] of pinNodes) {
+      if (!shown.has(id)) {
+        node.remove();
+        pinNodes.delete(id);
       }
     }
   }
 
-  function renderTargetInfo() {
-    if (!selectedEl) {
-      return;
+  function makeRow(item, index) {
+    const row = document.createElement("div");
+    row.className = "item";
+    const isOpen = item.status === "open";
+    const main = document.createElement(isOpen ? "button" : "div");
+    main.className = `item-main${isOpen ? "" : " busy"}`;
+    if (isOpen) {
+      main.type = "button";
+      main.dataset.action = "edit";
+      main.dataset.id = item.id;
     }
-    const info = describeElement(selectedEl);
-    const deviceLabel = window.innerWidth < 768 ? "手機" : "電腦";
-    const preview = info.text ? `「${info.text.slice(0, 60)}」` : "（無文字內容）";
-    targetMeta.textContent = `${deviceLabel} ${window.innerWidth}×${window.innerHeight} · <${info.tag}> ${preview}`;
-    targetSelectorEl.textContent = info.selector || `<${info.tag}>`;
-    parentBtn.disabled = !selectedEl.parentElement || selectedEl.parentElement === document.body;
-    positionHighlight(selectedEl);
-  }
-
-  function openSheet(el) {
-    selectedEl = el;
-    sheetError.hidden = true;
-    promptInput.value = "";
-    renderTargetInfo();
-    sheetWrap.hidden = false;
-    document.addEventListener("keydown", onKeyDown, true);
-    setTimeout(() => promptInput.focus(), 50);
-    fetchItems(); // Show who this would go to as of now.
-  }
-
-  function closeSheet() {
-    sheetWrap.hidden = true;
-    highlight.hidden = true;
-    selectedEl = null;
-    document.removeEventListener("keydown", onKeyDown, true);
-    if (annotating) {
-      startPicking();
+    const number = document.createElement("b");
+    number.textContent = String(index + 1);
+    const text = document.createElement("div");
+    text.className = "item-text";
+    const where = document.createElement("small");
+    const place = helpers.nameOf(item.tag, item.text);
+    where.textContent = item.url === pageUrl() ? place : `${place} ${item.url}`;
+    text.append(item.prompt, where);
+    main.append(number, text);
+    row.append(main);
+    if (isOpen) {
+      const edit = document.createElement("span");
+      edit.className = "act";
+      edit.innerHTML = `${ICONS.pen}修改`;
+      main.append(edit);
     } else {
-      dock.hidden = false;
+      const back = document.createElement("button");
+      back.type = "button";
+      back.className = "act";
+      back.dataset.action = "back";
+      back.dataset.id = item.id;
+      back.textContent = "退回";
+      row.append(back);
     }
+    return row;
   }
 
-  const statusOf = (item) => item.status || "open";
-
-  function updateCount() {
-    const openCount = items.filter((item) => statusOf(item) === "open").length;
-    const isRunning = dispatchInfo.job && dispatchInfo.job.status === "running";
-    countEl.textContent = isRunning ? "改中" : String(openCount);
-    minPill.textContent = isRunning ? "…" : openCount > 0 ? String(openCount) : "標";
-    dispatchAllBtn.disabled = isRunning || openCount === 0;
-    dispatchAllBtn.textContent = isRunning
-      ? "Agent 修改中…"
-      : `整理並送給 Agent${openCount > 0 ? ` (${openCount})` : ""}`;
-  }
-
-  // Where the sent annotations stand, in one line; empty when there is nothing to say.
-  function progressText() {
-    const { status } = dispatchInfo.job;
-    if (items.some((item) => statusOf(item) === "queued")) {
-      return conversations.length ? "排隊中" : "還沒有對話收到，到 Claude 講一句話就會開始";
+  let listShown = "";
+  function drawList() {
+    el.panel.hidden = !listOpen || isWriting();
+    if (el.panel.hidden) {
+      listShown = "";
+      return;
     }
-    if (items.some((item) => statusOf(item) === "processing")) {
-      if (status === "stopped") {
-        return "AI 停下來了，請看 Claude 的對話";
+    const names = conversations.map((entry) => [entry.id, entry.title]);
+    const wanted = JSON.stringify([items, names, pageUrl()]);
+    if (wanted !== listShown) {
+      // Redrawn only on a real change, so a poll does not pull the list from under a finger.
+      listShown = wanted;
+      const active = activeItems();
+      if (active.length) {
+        el.list.replaceChildren(...active.map(makeRow));
+      } else {
+        const empty = document.createElement("p");
+        empty.className = "quiet";
+        empty.textContent = "還沒有標註";
+        el.list.replaceChildren(empty);
       }
-      if (status === "handed_off") {
-        return "AI 正在改";
-      }
+      const done = items.filter((item) => item.status === "done").reverse();
+      el.doneBox.hidden = !done.length;
+      setText(el.doneTitle, `已完成（${done.length}）`);
+      el.doneList.replaceChildren(
+        ...done.map((item) => {
+          const line = document.createElement("p");
+          line.textContent = item.prompt;
+          return line;
+        })
+      );
+      el.foot.hidden = !items.length;
+      el.copyBtn.hidden = !openItems().length;
+      el.sendTo.hidden = !conversations.length;
+      el.sendToSelect.replaceChildren(
+        ...conversations.map((entry) => new Option(entry.title || entry.id.slice(0, 8), entry.id))
+      );
     }
-    return "";
-  }
-
-  function renderNote() {
-    const text = progressText();
-    const covered =
-      annotating || !sheetWrap.hidden || !drawerWrap.hidden || !phoneWrap.hidden || !toastEl.hidden;
-    if (noteEl.textContent !== text) {
-      noteEl.textContent = text;
-    }
-    noteEl.hidden = covered || !text || dock.hidden;
-    reloadNote.hidden = covered || Boolean(text) || !finished;
-  }
-
-  function renderSendTo() {
     const current = conversations.some((entry) => entry.id === chosenId) ? chosenId : targetId;
-    for (const label of sendToEls) {
-      label.hidden = !conversations.length;
-      const select = label.querySelector("select");
-      const wanted = conversations.map((entry) => `${entry.id} ${entry.title}`).join("\n");
-      if (select.dataset.shown !== wanted) {
-        select.dataset.shown = wanted;
-        select.replaceChildren(
-          ...conversations.map((entry) => new Option(entry.title || entry.id.slice(0, 8), entry.id))
-        );
-      }
-      select.value = current || "";
+    el.sendToSelect.value = current || "";
+    el.jobError.hidden = !(job.status === "error" && job.error);
+    setText(el.jobError, job.error || "");
+  }
+
+  function setPressed(node, on) {
+    node.setAttribute("aria-pressed", String(on));
+  }
+
+  function draw() {
+    const writing = isWriting();
+    const waiting = openItems().length;
+    el.fab.hidden = open || writing;
+    el.bar.hidden = !open || writing;
+    for (const badge of [el.fabCount, el.listCount]) {
+      badge.hidden = !waiting;
+      setText(badge, String(waiting));
+    }
+    setPressed(el.pickBtn, picking);
+    setPressed(el.listBtn, listOpen);
+    const sent = sentTimer !== null;
+    const sendLook = sent ? `${ICONS.done}送出了` : `${ICONS.send}送出`;
+    if (el.sendBtn.dataset.look !== String(sent)) {
+      el.sendBtn.dataset.look = String(sent);
+      el.sendBtn.innerHTML = sendLook;
+      el.sendBtn.classList.toggle("sent", sent);
+    }
+    el.sendBtn.disabled = sent || !waiting || job.status === "running";
+
+    const progress = helpers.progressText(items, job.status, conversations.length > 0);
+    const covered = writing || listOpen || !el.phone.hidden;
+    const text = toast || progress;
+    setText(el.note, text);
+    el.note.hidden = covered || !text || (!open && !toast);
+    el.reload.hidden = covered || Boolean(text) || !finished;
+
+    if (!writing && !picking) {
+      el.box.hidden = true;
+    }
+    drawList();
+    drawPins();
+  }
+
+  function showToast(text) {
+    toast = text;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toast = "";
+      draw();
+    }, 3200);
+    draw();
+  }
+
+  /* ---------- opening, picking, writing ---------- */
+
+  function setOpen(next) {
+    // Only when the person opens it: after a reload the toolbar is simply there.
+    el.bar.classList.toggle("grow", next);
+    open = next;
+    if (!open) {
+      picking = false;
+      listOpen = false;
+    }
+    try {
+      // Kept across pages of this tab, so going through a site does not close the toolbar.
+      window.sessionStorage.setItem("dev-prompt-open", open ? "1" : "");
+    } catch {
+      // Storage can be turned off; the toolbar then starts closed on every page.
     }
   }
 
-  function renderStatusCard() {
-    const job = dispatchInfo.job;
-    if (!job || job.status === "idle") {
-      statusCard.hidden = true;
+  function setPicking(next) {
+    picking = next;
+    if (picking) {
+      listOpen = false;
+    }
+  }
+
+  function openPop({ target, item = null, at }) {
+    picked = target;
+    editing = item;
+    smallerParts = [];
+    clickAt = at;
+    listOpen = false;
+    el.popError.hidden = true;
+    el.input.value = item ? item.prompt : "";
+    el.newRow.hidden = Boolean(item);
+    el.editRow.hidden = !item;
+    el.box.classList.remove("moving");
+    el.pop.hidden = false;
+    updatePop();
+    draw();
+    el.input.focus({ preventScroll: true });
+    if (isSmallScreen()) {
+      revealPicked();
+    }
+  }
+
+  function updatePop() {
+    const info = picked ? describe(picked) : null;
+    setText(
+      el.popName,
+      info
+        ? helpers.nameOf(info.tag, info.text || info.label)
+        : helpers.nameOf(editing.tag, editing.text)
+    );
+    el.bigger.hidden = Boolean(editing) || !canGrow();
+    el.smaller.hidden = Boolean(editing) || !smallerParts.length;
+    moveBox(picked);
+    placePop();
+  }
+
+  const view = window.visualViewport;
+  const visibleArea = () =>
+    view ? { height: view.height, top: view.offsetTop } : { height: window.innerHeight, top: 0 };
+
+  // On a phone the window sits at the bottom; bring the picked part above it.
+  // Parts that cannot scroll clear (a fixed menu, the end of the page) get the window on top.
+  function revealPicked() {
+    el.pop.classList.remove("on-top");
+    if (!picked) {
       return;
     }
-    statusCard.hidden = false;
-    statusCard.innerHTML = "";
-
-    const header = document.createElement("div");
-    header.className = "dp-row";
-    const title = document.createElement("strong");
-
-    if (job.status === "running") {
-      statusCard.className = "dp-status-card dp-status-running";
-      title.textContent = `Agent（${job.mode}）正在修改中…`;
-      header.append(title);
-      statusCard.append(header);
-      return;
-    }
-
-    if (["queued", "handed_off", "stopped"].includes(job.status)) {
-      const text = progressText();
-      statusCard.hidden = !text;
-      statusCard.className = "dp-status-card dp-status-running";
-      title.textContent = text;
-      header.append(title);
-      statusCard.append(header);
-      return;
-    }
-
-    if (job.status === "done") {
-      statusCard.className = "dp-status-card dp-status-done";
-      title.textContent = "改好了";
-      const reloadBtn = document.createElement("button");
-      reloadBtn.type = "button";
-      reloadBtn.className = "dp-btn dp-btn-success";
-      reloadBtn.textContent = "重新整理看結果";
-      reloadBtn.addEventListener("click", () => window.location.reload());
-      header.append(title, reloadBtn);
-      statusCard.append(header);
-      if (job.summary) {
-        const p = document.createElement("p");
-        p.className = "dp-status-summary";
-        p.textContent = job.summary;
-        statusCard.append(p);
+    // Not measured from the window itself: it is still sliding in.
+    const { height, top } = visibleArea();
+    const size = el.pop.offsetHeight + 8;
+    const room = top + height - size - 16;
+    let rect = picked.getBoundingClientRect();
+    if (rect.bottom > room && rect.top > 24) {
+      window.scrollBy({ top: Math.min(rect.bottom - room, rect.top - 24), behavior: "instant" });
+      rect = picked.getBoundingClientRect();
+      if (rect.bottom > room + 16 && rect.top > top + size) {
+        el.pop.classList.add("on-top");
       }
+    }
+    moveBox(picked);
+  }
+
+  function closePop() {
+    el.pop.hidden = true;
+    picked = null;
+    hovered = null;
+    moveBox(null);
+    editing = null;
+    smallerParts = [];
+    draw();
+  }
+
+  function resizePicked(next) {
+    picked = next;
+    el.box.classList.add("moving");
+    updatePop();
+  }
+
+  function showPopError(text) {
+    setText(el.popError, text);
+    el.popError.hidden = false;
+    placePop();
+  }
+
+  // Runs one save at a time, and keeps what was written when it does not work out.
+  async function savePop(work) {
+    const prompt = el.input.value.trim();
+    if (!prompt) {
+      el.input.focus();
       return;
     }
+    if (busy) {
+      return;
+    }
+    busy = true;
+    try {
+      await work(prompt);
+    } catch {
+      showPopError("預覽已經關掉了");
+    } finally {
+      busy = false;
+    }
+  }
 
-    statusCard.className = "dp-status-card dp-status-error";
-    title.textContent = "送給 Agent 失敗";
-    header.append(title);
-    statusCard.append(header);
-    if (job.error) {
-      const p = document.createElement("p");
-      p.className = "dp-status-summary";
-      p.textContent = job.error;
-      statusCard.append(p);
+  const addPicked = (sendNow) =>
+    savePop(async (prompt) => {
+      const info = describe(picked);
+      const rect = picked.getBoundingClientRect();
+      const { ok, data } = await api(apiBase, "POST", {
+        url: pageUrl(),
+        page_title: document.title,
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+        selector: info.selector,
+        tag: info.tag,
+        text: info.text || info.label,
+        attributes: info.attributes,
+        rect: {
+          top: Math.round(rect.top),
+          left: Math.round(rect.left),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        },
+        prompt,
+      });
+      if (!ok) {
+        showPopError("送不出去，請再試一次");
+        return;
+      }
+      items.push({ ...data.item, isNew: !sendNow });
+      finished = false;
+      if (sendNow) {
+        // Sending right away means the person is done picking; show how it goes instead.
+        picking = false;
+      }
+      closePop();
+      if (sendNow) {
+        await send([data.item.id]);
+      }
+    });
+
+  const saveEdit = () =>
+    savePop(async (prompt) => {
+      const { ok } = await api(`${apiBase}${encodeURIComponent(editing.id)}/`, "PATCH", { prompt });
+      if (!ok) {
+        showPopError("送不出去，請再試一次");
+        await refresh();
+        return;
+      }
+      closePop();
+      await refresh();
+    });
+
+  /* ---------- talking to the preview ---------- */
+
+  async function refresh() {
+    let result;
+    try {
+      result = await api(apiBase);
+    } catch {
+      return; // The preview may be restarting; the next round tries again.
+    }
+    if (!result.ok) {
+      return;
+    }
+    const { data } = result;
+    const before = new Map(items.map((item) => [item.id, item.status]));
+    items = (Array.isArray(data.items) ? data.items : []).map((item) => ({
+      ...item,
+      status: item.status || "open",
+    }));
+    if (
+      items.some(
+        (item) => item.status === "done" && ["queued", "processing"].includes(before.get(item.id))
+      )
+    ) {
+      finished = true;
+    }
+    const failed = data.job?.status === "error" && job.status !== "error" && job.status !== "idle";
+    job = data.job || job;
+    conversations = Array.isArray(data.conversations) ? data.conversations : [];
+    targetId = data.target_id || null;
+    if (data.phone) {
+      el.phoneBtn.hidden = !data.phone.allowed;
+      showPhoneState(data.phone.open);
+    }
+    if (failed) {
+      showToast("送不出去，請再試一次");
+    } else {
+      draw();
     }
   }
 
   // Always on, so a phone and a computer showing the same page both learn of a change.
   function schedulePoll() {
     clearTimeout(pollTimer);
-    const { status } = dispatchInfo.job;
-    const waiting = status === "running" || items.some((item) => statusOf(item) === "queued");
-    const working = items.some((item) => statusOf(item) === "processing");
+    const waiting = job.status === "running" || items.some((item) => item.status === "queued");
+    const working = items.some((item) => item.status === "processing");
     pollTimer = setTimeout(
       async () => {
-        const prevStatus = dispatchInfo.job.status;
         if (!document.hidden) {
-          await fetchItems();
-        }
-        if (prevStatus === "running" && dispatchInfo.job.status === "done") {
-          showToast("Agent 已改好！點開清單或直接重新整理看結果");
-        } else if (prevStatus === "running" && dispatchInfo.job.status === "error") {
-          showToast("Agent 執行失敗，請打開清單查看原因");
-        } else if (prevStatus !== "error" && dispatchInfo.job.status === "error") {
-          showToast("送給 Agent 失敗");
+          await refresh();
         }
         schedulePoll();
       },
@@ -882,253 +845,48 @@
     );
   }
 
-  async function fetchItems() {
+  async function send(ids = null) {
     try {
-      const res = await api(apiBase);
-      if (!res.ok) {
+      const { ok } = await api(`${rootBase}dispatch/`, "POST", {
+        ...(ids ? { item_ids: ids } : {}),
+        ...(chosenId ? { to: chosenId } : {}),
+      });
+      if (!ok) {
+        showToast("送不出去，請再試一次");
+        await refresh();
         return;
       }
-      const data = await res.json();
-      const before = new Map(items.map((item) => [item.id, statusOf(item)]));
-      items = Array.isArray(data.items) ? data.items : [];
-      if (
-        items.some(
-          (item) =>
-            statusOf(item) === "done" && ["queued", "processing"].includes(before.get(item.id))
-        )
-      ) {
-        finished = true;
-      }
-      conversations = Array.isArray(data.conversations) ? data.conversations : [];
-      targetId = data.target_id || null;
-      if (data.phone) {
-        phoneBtn.hidden = !data.phone.allowed;
-        showPhoneState(data.phone.open);
-      }
-      if (data.job) {
-        dispatchInfo = {
-          job: data.job,
-          dispatch_mode: data.dispatch_mode,
-          has_waiter: Boolean(data.has_waiter),
-        };
-      }
-      updateCount();
-      renderSendTo();
-      renderStatusCard();
-      renderNote();
-      if (!drawerWrap.hidden) {
-        renderDrawer();
-      }
-    } catch {
-      // Quietly retry on next action if proxy restarted.
-    }
-  }
-
-  async function dispatchToAgent(itemIds = null) {
-    try {
-      const res = await api(`${rootBase}dispatch/`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...(itemIds ? { item_ids: itemIds } : {}),
-          ...(chosenId ? { to: chosenId } : {}),
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        showToast(data.error || "送給 Agent 失敗");
-        return false;
-      }
-      dispatchInfo.job = data.job;
-      // The sent items are now 處理中 on the server; pull them so the list and count follow.
-      await fetchItems();
+      picking = false;
+      listOpen = false;
+      finished = false;
+      clearTimeout(sentTimer);
+      sentTimer = setTimeout(() => {
+        sentTimer = null;
+        draw();
+      }, 1500);
+      await refresh();
       schedulePoll();
-      // For a conversation the note above the toolbar keeps saying where things stand.
-      if (data.job.status === "running") {
-        showToast("已整理成 Prompt，Agent 開始修改中…");
-      }
-      return true;
     } catch {
-      showToast("連不到 dev-prompt 代理伺服器");
-      return false;
+      showToast("預覽已經關掉了");
     }
   }
 
-  function showPhoneState(open) {
-    phoneBtn.classList.toggle("dp-btn-on", open);
-    phoneBtn.setAttribute("aria-pressed", String(open));
-    closePhoneBtn.hidden = !open;
-  }
-
-  async function openPhone() {
+  async function change(url, method, body) {
     try {
-      const res = await api(`${rootBase}phone`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: `${window.location.pathname}${window.location.search}` }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        phoneQr.setAttribute("viewBox", `0 0 ${data.qr.size} ${data.qr.size}`);
-        phoneQr.querySelector("path").setAttribute("d", data.qr.path);
-      }
-      phoneQr.toggleAttribute("hidden", !res.ok);
-      phoneText.textContent = res.ok ? "手機要連同一個 Wi-Fi" : data.error;
-      showPhoneState(res.ok);
-      phoneWrap.hidden = false;
-      document.addEventListener("keydown", onKeyDown, true);
-      renderNote();
-    } catch {
-      showToast("連不到 dev-prompt 代理伺服器");
-    }
-  }
-
-  function hidePhonePanel() {
-    phoneWrap.hidden = true;
-    document.removeEventListener("keydown", onKeyDown, true);
-    renderNote();
-  }
-
-  async function closePhone() {
-    try {
-      const res = await api(`${rootBase}phone`, { method: "DELETE" });
-      if (res.ok) {
-        showPhoneState(false);
-        hidePhonePanel();
+      const { ok } = await api(url, method, body);
+      if (!ok) {
+        showToast("送不出去，請再試一次");
       }
     } catch {
-      showToast("連不到 dev-prompt 代理伺服器");
+      showToast("預覽已經關掉了");
     }
+    await refresh();
   }
 
-  async function submitPrompt(sendImmediately) {
-    const prompt = promptInput.value.trim();
-    if (!prompt) {
-      sheetError.textContent = "請先輸入想修改的內容";
-      sheetError.hidden = false;
-      promptInput.focus();
-      return;
-    }
-    if (!selectedEl) {
-      return;
-    }
-    saveOnlyBtn.disabled = true;
-    saveSendBtn.disabled = true;
-    sheetError.hidden = true;
-    const info = describeElement(selectedEl);
-    const rect = selectedEl.getBoundingClientRect();
-    const payload = {
-      url: `${window.location.pathname}${window.location.search}`,
-      page_title: document.title,
-      viewport: { width: window.innerWidth, height: window.innerHeight },
-      selector: info.selector,
-      tag: info.tag,
-      text: info.text,
-      attributes: info.attributes,
-      rect: {
-        top: Math.round(rect.top),
-        left: Math.round(rect.left),
-        width: Math.round(rect.width),
-        height: Math.round(rect.height),
-      },
-      prompt,
-    };
+  async function copyAll() {
     try {
-      const res = await api(apiBase, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        sheetError.textContent = data.error || "送出失敗，請再試一次";
-        sheetError.hidden = false;
-        return;
-      }
-      items.push(data.item);
-      updateCount();
-      if (sendImmediately) {
-        // Sending right away means the person is done picking; show how it goes instead.
-        annotating = false;
-      }
-      closeSheet();
-      if (sendImmediately) {
-        const ok = await dispatchToAgent([data.item.id]);
-        if (!ok) {
-          endAnnotating();
-          drawerWrap.hidden = false;
-          renderDrawer();
-        }
-      } else {
-        showToast("已存進清單，可以接著點下一個");
-      }
-    } catch {
-      sheetError.textContent = "連不到 dev-prompt 代理伺服器";
-      sheetError.hidden = false;
-    } finally {
-      saveOnlyBtn.disabled = false;
-      saveSendBtn.disabled = false;
-    }
-  }
-
-  async function setItemStatus(item, nextStatus) {
-    try {
-      const res = await api(`${apiBase}${encodeURIComponent(item.id)}/`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: nextStatus }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        items = items.map((entry) => (entry.id === item.id ? data.item : entry));
-        updateCount();
-        renderDrawer();
-      }
-    } catch {
-      showToast("更新狀態失敗");
-    }
-  }
-
-  async function deleteItem(id) {
-    try {
-      const res = await api(`${apiBase}${encodeURIComponent(id)}/`, {
-        method: "DELETE",
-      });
-      if (res.ok) {
-        items = items.filter((item) => item.id !== id);
-        updateCount();
-        renderDrawer();
-      }
-    } catch {
-      showToast("刪除失敗");
-    }
-  }
-
-  async function clearAll() {
-    try {
-      const res = await api(`${apiBase}clear/`, {
-        method: "POST",
-      });
-      if (res.ok) {
-        items = [];
-        updateCount();
-        renderDrawer();
-        showToast("已清空所有標註");
-      }
-    } catch {
-      showToast("清空失敗");
-    }
-  }
-
-  async function copyOrganizedPrompt() {
-    try {
-      const res = await api(`${rootBase}prompt-preview/`);
-      if (!res.ok) {
-        return;
-      }
-      const data = await res.json();
+      const { data } = await api(`${rootBase}prompt-preview/`);
       if (!data.prompt) {
-        showToast("目前沒有待處理的標註");
         return;
       }
       if (navigator.clipboard && window.isSecureContext) {
@@ -1136,223 +894,268 @@
       } else {
         const area = document.createElement("textarea");
         area.value = data.prompt;
-        area.style.position = "fixed";
-        area.style.opacity = "0";
-        document.body.appendChild(area);
+        shadow.appendChild(area);
         area.select();
         document.execCommand("copy");
         area.remove();
       }
-      showToast(`已複製整理好的完整 Prompt（${data.open_count} 筆）`);
+      el.copyBtn.textContent = "已複製";
+      setTimeout(() => (el.copyBtn.textContent = "複製"), 1500);
     } catch {
-      showToast("複製失敗，請確認代理伺服器仍在執行");
+      showToast("送不出去，請再試一次");
     }
   }
 
-  // Open items on top, newest first, then the ones an agent is working on;
-  // done ones fold away under 已完成 so the list does not pile up.
-  function renderDrawer() {
-    renderStatusCard();
-    listEl.innerHTML = "";
-    if (!items.length) {
-      const empty = document.createElement("p");
-      empty.className = "dp-empty";
-      empty.textContent = "目前還沒有標註。點右下角「點選標註」就能直接在畫面上點選要改的地方。";
-      listEl.appendChild(empty);
+  function askToClear() {
+    if (clearTimer === null) {
+      el.clearBtn.textContent = "確定清空？";
+      clearTimer = setTimeout(stopAskingToClear, 3000);
       return;
     }
-    const newestFirst = [...items].reverse();
-    const openItems = newestFirst.filter((item) => statusOf(item) === "open");
-    const processingItems = newestFirst.filter((item) =>
-      ["queued", "processing"].includes(statusOf(item))
-    );
-    const doneItems = newestFirst.filter((item) => statusOf(item) === "done");
-    if (!openItems.length) {
-      const empty = document.createElement("p");
-      empty.className = "dp-empty";
-      empty.textContent = "目前沒有待處理的標註。";
-      listEl.appendChild(empty);
+    stopAskingToClear();
+    change(`${apiBase}clear/`, "POST");
+  }
+
+  function stopAskingToClear() {
+    clearTimeout(clearTimer);
+    clearTimer = null;
+    el.clearBtn.textContent = "清空";
+  }
+
+  /* ---------- phone ---------- */
+
+  function showPhoneState(isOpen) {
+    setPressed(el.phoneBtn, isOpen);
+    el.closePhone.hidden = !isOpen;
+  }
+
+  async function openPhone() {
+    try {
+      const { ok, data } = await api(`${rootBase}phone`, "POST", { path: pageUrl() });
+      if (ok) {
+        el.qr.setAttribute("viewBox", `0 0 ${data.qr.size} ${data.qr.size}`);
+        el.qr.querySelector("path").setAttribute("d", data.qr.path);
+      }
+      el.qr.toggleAttribute("hidden", !ok);
+      setText(el.phoneText, ok ? "手機要連同一個 Wi-Fi" : data.error || "送不出去，請再試一次");
+      showPhoneState(ok);
+      picking = false;
+      listOpen = false;
+      el.phone.hidden = false;
+      draw();
+    } catch {
+      showToast("預覽已經關掉了");
     }
-    for (const item of openItems) {
-      listEl.appendChild(makeCard(item));
+  }
+
+  function hidePhone() {
+    el.phone.hidden = true;
+    draw();
+  }
+
+  async function closePhone() {
+    hidePhone();
+    await change(`${rootBase}phone`, "DELETE");
+  }
+
+  /* ---------- events ---------- */
+
+  function editItem(id, node) {
+    const item = items.find((entry) => entry.id === id);
+    if (!item || item.status !== "open") {
+      return;
     }
-    if (processingItems.length) {
-      const heading = document.createElement("p");
-      heading.className = "dp-section-title";
-      heading.textContent = `處理中（${processingItems.length}）`;
-      listEl.appendChild(heading);
-      for (const item of processingItems) {
-        listEl.appendChild(makeCard(item));
+    const target = item.url === pageUrl() ? findBySelector(item.selector) : null;
+    if (target) {
+      const rect = target.getBoundingClientRect();
+      if (rect.top < 0 || rect.bottom > window.innerHeight) {
+        target.scrollIntoView({ block: "center" });
       }
     }
-    if (doneItems.length) {
-      const section = document.createElement("details");
-      section.className = "dp-done";
-      // The list redraws while a send is polled; keep the section as the person left it.
-      section.open = doneOpen;
-      section.addEventListener("toggle", () => {
-        doneOpen = section.open;
-      });
-      const summary = document.createElement("summary");
-      summary.textContent = `已完成（${doneItems.length}）`;
-      section.append(summary, ...doneItems.map(makeCard));
-      listEl.appendChild(section);
-    }
+    const from = (target || node).getBoundingClientRect();
+    openPop({ target, item, at: { x: from.left + Math.min(from.width, 80) / 2, y: from.top } });
   }
 
-  function makeCard(item) {
-    const card = document.createElement("div");
-    card.className = "dp-item";
-
-    const top = document.createElement("div");
-    top.className = "dp-row";
-
-    const badge = document.createElement("span");
-    const status = statusOf(item);
-    const badgeLook = {
-      open: ["dp-badge-open", "待處理"],
-      queued: ["dp-badge-processing", "排隊中"],
-      processing: ["dp-badge-processing", "處理中"],
-      done: ["dp-badge-done", "已處理"],
-    }[status] || ["dp-badge-open", "待處理"];
-    badge.className = `dp-badge ${badgeLook[0]}`;
-    const device = item.device === "mobile" ? "手機" : "電腦";
-    const size = item.viewport && item.viewport.width ? ` ${item.viewport.width}px` : "";
-    badge.textContent = `${badgeLook[1]} · ${device}${size}`;
-
-    const actions = document.createElement("div");
-    actions.className = "dp-actions";
-
-    const makeButton = (label, onClick) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "dp-btn dp-btn-surface";
-      btn.textContent = label;
-      btn.addEventListener("click", onClick);
-      return btn;
-    };
-
-    if (status === "done") {
-      actions.append(makeButton("重開", () => setItemStatus(item, "open")));
-    } else {
-      actions.append(makeButton("完成", () => setItemStatus(item, "done")));
-    }
-    if (status === "processing" || status === "queued") {
-      // For when the agent never got to it: put it back so the next send includes it.
-      actions.append(makeButton("退回", () => setItemStatus(item, "open")));
-    }
-    actions.append(makeButton("刪除", () => deleteItem(item.id)));
-    top.append(badge, actions);
-
-    const meta = document.createElement("div");
-    meta.className = "dp-target-meta";
-    meta.textContent = `${item.url || "/"} · ${item.created_at || ""}`;
-
-    const selector = document.createElement("div");
-    selector.className = "dp-target-selector";
-    selector.textContent = `${item.selector || `<${item.tag}>`}${item.text ? ` · 「${item.text.slice(0, 40)}」` : ""}`;
-
-    const prompt = document.createElement("p");
-    prompt.className = "dp-prompt-text";
-    prompt.textContent = item.prompt;
-
-    card.append(top, meta, selector, prompt);
-    if (item.resolution) {
-      const resNote = document.createElement("p");
-      resNote.className = "dp-resolution";
-      resNote.textContent = `處理紀錄：${item.resolution}`;
-      card.append(resNote);
-    }
-    return card;
-  }
+  const actions = {
+    open() {
+      setOpen(true);
+      setPicking(true);
+      refresh();
+    },
+    close: () => setOpen(false),
+    pick: () => setPicking(!picking),
+    list() {
+      listOpen = !listOpen;
+      picking = false;
+      refresh();
+    },
+    send: () => send(),
+    phone: openPhone,
+    "hide-phone": hidePhone,
+    "close-phone": closePhone,
+    cancel: closePop,
+    bigger() {
+      smallerParts.push(picked);
+      resizePicked(picked.parentElement);
+    },
+    smaller: () => resizePicked(smallerParts.pop()),
+    add: () => addPicked(false),
+    "send-now": () => addPicked(true),
+    save: saveEdit,
+    delete() {
+      const { id } = editing;
+      closePop();
+      change(`${apiBase}${encodeURIComponent(id)}/`, "DELETE");
+    },
+    edit: (node) => editItem(node.dataset.id, node),
+    back: (node) => change(`${apiBase}${encodeURIComponent(node.dataset.id)}/`, "PATCH", { status: "open" }),
+    copy: copyAll,
+    clear: askToClear,
+    reload: () => window.location.reload(),
+  };
 
   shadow.addEventListener("click", (event) => {
-    const target = event.target instanceof Element ? event.target.closest("[data-action]") : null;
-    if (!target) {
-      return;
+    const node = event.target instanceof Element ? event.target.closest("[data-action]") : null;
+    if (node && !node.disabled) {
+      actions[node.dataset.action](node);
+      draw();
     }
-    const action = target.getAttribute("data-action");
-    if (action === "start-pick") {
-      startPicking();
-    } else if (action === "cancel-pick") {
-      endAnnotating();
-    } else if (action === "minimize") {
-      dock.hidden = true;
-      minPill.hidden = false;
-    } else if (action === "restore") {
-      minPill.hidden = true;
-      dock.hidden = false;
-    } else if (action === "open-drawer") {
-      drawerWrap.hidden = false;
-      fetchItems();
-      renderDrawer();
-    } else if (action === "close-drawer") {
-      drawerWrap.hidden = true;
-    } else if (action === "select-parent") {
-      if (selectedEl && selectedEl.parentElement && selectedEl.parentElement !== document.body) {
-        selectedEl = selectedEl.parentElement;
-        renderTargetInfo();
-      }
-    } else if (action === "close-sheet") {
-      closeSheet();
-    } else if (action === "save-only") {
-      submitPrompt(false);
-    } else if (action === "save-and-send") {
-      submitPrompt(true);
-    } else if (action === "dispatch-all") {
-      dispatchToAgent(null);
-    } else if (action === "open-phone") {
-      openPhone();
-    } else if (action === "hide-phone") {
-      hidePhonePanel();
-    } else if (action === "close-phone") {
-      closePhone();
-    } else if (action === "reload") {
-      window.location.reload();
-    } else if (action === "copy-prompt") {
-      copyOrganizedPrompt();
-    } else if (action === "clear-all") {
-      clearAll();
-    }
-    renderNote();
   });
 
-  for (const label of sendToEls) {
-    label.querySelector("select").addEventListener("change", (event) => {
-      chosenId = event.target.value;
-      renderSendTo();
-    });
+  function onEscape() {
+    if (!el.phone.hidden) {
+      hidePhone();
+    } else if (isWriting()) {
+      closePop();
+    } else if (listOpen) {
+      listOpen = false;
+    } else if (picking) {
+      picking = false;
+    } else {
+      return false;
+    }
+    draw();
+    return true;
   }
 
-  phoneWrap.addEventListener("click", (event) => {
-    if (event.target === phoneWrap) {
-      hidePhonePanel();
-    }
+  // Keys typed into the tool stay in it, so a site's own shortcuts do not fire.
+  for (const type of ["keydown", "keyup", "keypress"]) {
+    shadow.addEventListener(type, (event) => {
+      event.stopPropagation();
+      if (type !== "keydown" || event.isComposing) {
+        return;
+      }
+      if (event.key === "Escape") {
+        onEscape();
+      } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && isWriting()) {
+        event.preventDefault();
+        if (editing) {
+          saveEdit();
+        } else {
+          addPicked(false);
+        }
+      }
+    });
+  }
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key === "Escape" && event.target !== host && onEscape()) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    true
+  );
+
+  el.sendToSelect.addEventListener("change", () => {
+    chosenId = el.sendToSelect.value;
   });
 
-  sheetWrap.addEventListener("click", (event) => {
-    if (event.target === sheetWrap) {
-      closeSheet();
-    }
-  });
+  const isPage = (target) => target instanceof Element && target !== host;
 
-  drawerWrap.addEventListener("click", (event) => {
-    if (event.target === drawerWrap) {
-      drawerWrap.hidden = true;
-    }
-  });
-
-  promptInput.addEventListener("keydown", (event) => {
-    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+  document.addEventListener(
+    "click",
+    (event) => {
+      if (!picking || !isPage(event.target)) {
+        return;
+      }
       event.preventDefault();
-      submitPrompt(true);
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      // While writing, a stray click on the page must not throw the text away.
+      if (!isWriting() && ![document.body, document.documentElement].includes(event.target)) {
+        openPop({ target: wholePart(event.target), at: { x: event.clientX, y: event.clientY } });
+      }
+    },
+    true
+  );
+
+  let hovered = null;
+  document.addEventListener(
+    "pointermove",
+    (event) => {
+      if (picking && !isWriting() && event.pointerType === "mouse") {
+        const target = isPage(event.target) ? wholePart(event.target) : null;
+        hovered = [document.body, document.documentElement].includes(target) ? null : target;
+        moveBox(hovered);
+      }
+    },
+    true
+  );
+
+  let frame = 0;
+  function follow() {
+    if (!frame) {
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (isWriting()) {
+          el.box.classList.remove("moving");
+          moveBox(picked);
+          placePop();
+        } else if (picking) {
+          moveBox(hovered);
+        }
+        drawPins();
+      });
     }
-  });
+  }
+  window.addEventListener("scroll", follow, { capture: true, passive: true });
+  window.addEventListener("resize", follow);
+  // Pages change without scrolling too: images load, sections open, apps swap pages.
+  setInterval(() => {
+    if (open && !document.hidden) {
+      follow();
+    }
+  }, 600);
+
+  // Keeps the window above the phone's on-screen keyboard.
+  function followKeyboard() {
+    const hiddenBelow = Math.max(0, window.innerHeight - view.height - view.offsetTop);
+    host.style.setProperty("--keyboard", `${Math.round(hiddenBelow)}px`);
+    host.style.setProperty("--view-top", `${Math.round(view.offsetTop)}px`);
+  }
+  if (view) {
+    view.addEventListener("resize", () => {
+      followKeyboard();
+      if (isWriting() && isSmallScreen()) {
+        revealPicked();
+      }
+    });
+    view.addEventListener("scroll", followKeyboard);
+  }
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
-      fetchItems().then(schedulePoll);
+      refresh().then(schedulePoll);
     }
   });
-  fetchItems().then(schedulePoll);
+
+  try {
+    open = window.sessionStorage.getItem("dev-prompt-open") === "1";
+  } catch {
+    // Starts closed.
+  }
+  draw();
+  refresh().then(schedulePoll);
 })();
