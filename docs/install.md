@@ -17,8 +17,14 @@ dev-prompt --help
 說明裡要有 `init`。找不到指令或沒有 `init` 時，先問使用者能不能安裝，同意後執行：
 
 ```bash
-npm install -g github:minuet878-prog/devprompt
+git clone https://github.com/minuet878-prog/devprompt.git ~/devprompt
 ```
+
+```bash
+npm install -g ~/devprompt
+```
+
+`~/devprompt` 要留著，指令會從那裡執行。資料夾已經存在時，確認它是這個專案，再用 `git -C ~/devprompt pull` 更新。不要改用 `npm install -g github:…`，npm 12 起預設會擋下來。
 
 ### 2. 列出要改的內容
 
