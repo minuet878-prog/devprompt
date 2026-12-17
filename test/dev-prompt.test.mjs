@@ -24,10 +24,15 @@ function close(server) {
   return new Promise((resolve) => server.close(resolve));
 }
 
+// Same as the toolbar and the command line: every request carries our own header.
+function api(url, options = {}) {
+  return fetch(url, { ...options, headers: { ...options.headers, "X-Dev-Prompt": "1" } });
+}
+
 async function waitForStatus(url, predicate, timeoutMs = 4000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    const res = await fetch(url);
+    const res = await api(url);
     const data = await res.json();
     if (predicate(data)) {
       return data;
@@ -209,7 +214,7 @@ describe("dev-prompt proxy and store", () => {
     assert.doesNotMatch(setCookie, /\bDomain=/i);
   });
 
-  test("rewrites Origin and Referer headers on POST for CSRF compatibility", async () => {
+  test("keeps Host, Origin and Referer in step on POST for CSRF compatibility", async () => {
     const res = await fetch(`${proxyUrl}/echo-post`, {
       method: "POST",
       headers: {
@@ -220,11 +225,11 @@ describe("dev-prompt proxy and store", () => {
     });
     assert.equal(res.status, 200);
     const echoed = await res.json();
-    const targetOrigin = new URL(upstreamUrl).origin;
-    assert.equal(echoed.host, new URL(upstreamUrl).host);
-    assert.equal(echoed.origin, targetOrigin);
-    assert.equal(echoed.referer, `${targetOrigin}/plain`);
-    assert.equal(lastUpstreamHeaders.host, new URL(upstreamUrl).host);
+    // The site sees the address the person uses, so the links it builds point back here.
+    assert.equal(echoed.host, new URL(proxyUrl).host);
+    assert.equal(echoed.origin, proxyUrl);
+    assert.equal(echoed.referer, `${proxyUrl}/plain`);
+    assert.equal(lastUpstreamHeaders.host, new URL(proxyUrl).host);
   });
 
   test("serves overlay script and manages prompt CRUD lifecycle", async () => {
@@ -233,14 +238,14 @@ describe("dev-prompt proxy and store", () => {
     assert.match(jsRes.headers.get("content-type") || "", /javascript/);
     assert.match(await jsRes.text(), /dev-prompt-host/);
 
-    const badRes = await fetch(`${proxyUrl}/__dev-prompt__/items/`, {
+    const badRes = await api(`${proxyUrl}/__dev-prompt__/items/`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ prompt: "   " }),
     });
     assert.equal(badRes.status, 400);
 
-    const createRes = await fetch(`${proxyUrl}/__dev-prompt__/items/`, {
+    const createRes = await api(`${proxyUrl}/__dev-prompt__/items/`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -257,19 +262,19 @@ describe("dev-prompt proxy and store", () => {
     const { item } = await createRes.json();
     assert.equal(item.device, "mobile");
     assert.equal(item.status, "open");
-    assert.equal(item.target, new URL(upstreamUrl).origin);
+    assert.equal(item.target, proxyUrl);
 
-    const previewRes = await fetch(`${proxyUrl}/__dev-prompt__/prompt-preview/`);
+    const previewRes = await api(`${proxyUrl}/__dev-prompt__/prompt-preview/`);
     const preview = await previewRes.json();
     assert.equal(preview.open_count, 1);
     assert.match(preview.prompt, /手機版按鈕間距拉大一點/);
 
-    const mdRes = await fetch(`${proxyUrl}/__dev-prompt__/prompts.md`);
+    const mdRes = await api(`${proxyUrl}/__dev-prompt__/prompts.md`);
     const md = await mdRes.text();
     assert.match(md, /手機 390×844/);
     assert.match(md, /手機版按鈕間距拉大一點/);
 
-    const patchRes = await fetch(`${proxyUrl}/__dev-prompt__/items/${item.id}/`, {
+    const patchRes = await api(`${proxyUrl}/__dev-prompt__/items/${item.id}/`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ status: "done", resolution: "已加大間距" }),
@@ -280,7 +285,7 @@ describe("dev-prompt proxy and store", () => {
     assert.equal(patched.item.resolution, "已加大間距");
     assert.match(formatMarkdown(store.load()), /目前沒有待處理的標註/);
 
-    const delRes = await fetch(`${proxyUrl}/__dev-prompt__/items/${item.id}/`, {
+    const delRes = await api(`${proxyUrl}/__dev-prompt__/items/${item.id}/`, {
       method: "DELETE",
     });
     assert.equal(delRes.status, 200);
@@ -288,7 +293,7 @@ describe("dev-prompt proxy and store", () => {
 
     store.add({ prompt: "第二筆測試", viewport: { width: 1280, height: 800 } });
     assert.equal(store.load()[0].device, "desktop");
-    const clearRes = await fetch(`${proxyUrl}/__dev-prompt__/items/clear/`, { method: "POST" });
+    const clearRes = await api(`${proxyUrl}/__dev-prompt__/items/clear/`, { method: "POST" });
     assert.equal(clearRes.status, 200);
     assert.equal(store.load().length, 0);
   });
@@ -303,11 +308,11 @@ describe("dev-prompt proxy and store", () => {
       prompt: "改成大一點的藍色按鈕",
     });
 
-    const waitPromise = fetch(`${proxyUrl}/__dev-prompt__/wait/`).then((r) => r.json());
+    const waitPromise = api(`${proxyUrl}/__dev-prompt__/wait/`).then((r) => r.json());
     // Wait briefly so the waiter registers on the server.
     await new Promise((r) => setTimeout(r, 30));
 
-    const dispatchRes = await fetch(`${proxyUrl}/__dev-prompt__/dispatch/`, {
+    const dispatchRes = await api(`${proxyUrl}/__dev-prompt__/dispatch/`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ item_ids: [item.id] }),
@@ -333,7 +338,7 @@ describe("dev-prompt proxy and store", () => {
       prompt: "改成 您是否有聽覺困擾？",
     });
 
-    const dispatchRes = await fetch(`${proxyUrl}/__dev-prompt__/dispatch/`, {
+    const dispatchRes = await api(`${proxyUrl}/__dev-prompt__/dispatch/`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ item_ids: [item.id] }),
@@ -342,11 +347,11 @@ describe("dev-prompt proxy and store", () => {
     const dispatchData = await dispatchRes.json();
     assert.equal(dispatchData.job.status, "queued");
 
-    const received = await fetch(`${proxyUrl}/__dev-prompt__/wait/`).then((r) => r.json());
+    const received = await api(`${proxyUrl}/__dev-prompt__/wait/`).then((r) => r.json());
     assert.deepEqual(received.item_ids, [item.id]);
     assert.match(received.prompt, /您是否有聽覺困擾/);
 
-    const status = await fetch(`${proxyUrl}/__dev-prompt__/dispatch/status/`).then((r) => r.json());
+    const status = await api(`${proxyUrl}/__dev-prompt__/dispatch/status/`).then((r) => r.json());
     assert.equal(status.job.status, "handed_off");
     assert.equal(store.load()[0].status, "processing");
     store.clear();
@@ -355,21 +360,21 @@ describe("dev-prompt proxy and store", () => {
   test("a sent item moves to processing and is left out of the next send", async () => {
     const first = store.add({ url: "/", viewport: { width: 1280, height: 800 }, prompt: "改標題" });
 
-    const firstWait = fetch(`${proxyUrl}/__dev-prompt__/wait/`).then((r) => r.json());
+    const firstWait = api(`${proxyUrl}/__dev-prompt__/wait/`).then((r) => r.json());
     await new Promise((r) => setTimeout(r, 30));
-    await fetch(`${proxyUrl}/__dev-prompt__/dispatch/`, { method: "POST" });
+    await api(`${proxyUrl}/__dev-prompt__/dispatch/`, { method: "POST" });
     assert.deepEqual((await firstWait).item_ids, [first.id]);
     assert.equal(store.load()[0].status, "processing");
 
-    const preview = await fetch(`${proxyUrl}/__dev-prompt__/prompt-preview/`).then((r) => r.json());
+    const preview = await api(`${proxyUrl}/__dev-prompt__/prompt-preview/`).then((r) => r.json());
     assert.equal(preview.open_count, 0);
-    const emptySend = await fetch(`${proxyUrl}/__dev-prompt__/dispatch/`, { method: "POST" });
+    const emptySend = await api(`${proxyUrl}/__dev-prompt__/dispatch/`, { method: "POST" });
     assert.equal(emptySend.status, 400);
 
     const second = store.add({ url: "/", viewport: { width: 1280, height: 800 }, prompt: "改按鈕" });
-    const secondWait = fetch(`${proxyUrl}/__dev-prompt__/wait/`).then((r) => r.json());
+    const secondWait = api(`${proxyUrl}/__dev-prompt__/wait/`).then((r) => r.json());
     await new Promise((r) => setTimeout(r, 30));
-    await fetch(`${proxyUrl}/__dev-prompt__/dispatch/`, { method: "POST" });
+    await api(`${proxyUrl}/__dev-prompt__/dispatch/`, { method: "POST" });
     const received = await secondWait;
     assert.deepEqual(received.item_ids, [second.id]);
     assert.doesNotMatch(received.prompt, /改標題/);
@@ -383,12 +388,12 @@ describe("dev-prompt proxy and store", () => {
 
   test("a queued send that gets replaced keeps the items it was holding", async () => {
     const first = store.add({ url: "/", viewport: { width: 1280, height: 800 }, prompt: "改標題" });
-    await fetch(`${proxyUrl}/__dev-prompt__/dispatch/`, { method: "POST" });
+    await api(`${proxyUrl}/__dev-prompt__/dispatch/`, { method: "POST" });
     const second = store.add({ url: "/", viewport: { width: 1280, height: 800 }, prompt: "改按鈕" });
-    const res = await fetch(`${proxyUrl}/__dev-prompt__/dispatch/`, { method: "POST" });
+    const res = await api(`${proxyUrl}/__dev-prompt__/dispatch/`, { method: "POST" });
     assert.equal((await res.json()).job.status, "queued");
 
-    const received = await fetch(`${proxyUrl}/__dev-prompt__/wait/`).then((r) => r.json());
+    const received = await api(`${proxyUrl}/__dev-prompt__/wait/`).then((r) => r.json());
     assert.deepEqual(received.item_ids, [first.id, second.id]);
     assert.match(received.prompt, /改標題/);
     assert.match(received.prompt, /改按鈕/);
@@ -474,7 +479,7 @@ describe("AgentDispatcher backends", () => {
         prompt: "標題下方多留一點空白",
       });
 
-      const res = await fetch(`${proxyUrl}/__dev-prompt__/dispatch/`, {
+      const res = await api(`${proxyUrl}/__dev-prompt__/dispatch/`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ item_ids: [item.id] }),
@@ -555,7 +560,7 @@ describe("AgentDispatcher backends", () => {
         prompt: "把頁尾文字對齊中央",
       });
 
-      const res = await fetch(`${proxyUrl}/__dev-prompt__/dispatch/`, {
+      const res = await api(`${proxyUrl}/__dev-prompt__/dispatch/`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: "{}",
