@@ -436,7 +436,10 @@ async function handleInternalRoute(
       try {
         const raw = await readRequestBody(req);
         const body = JSON.parse(raw.toString("utf8"));
-        const updated = store.updateStatus(itemId, body.status, body.resolution || "");
+        const updated =
+          body.prompt === undefined
+            ? store.updateStatus(itemId, body.status, body.resolution || "")
+            : store.updatePrompt(itemId, body.prompt);
         if (!updated) {
           sendJson(res, 404, { error: "找不到這筆標註" });
           return true;

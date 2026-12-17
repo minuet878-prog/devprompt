@@ -3,11 +3,13 @@ import { spawn } from "node:child_process";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
+import { createInterface } from "node:readline/promises";
 
 import { ConversationBook } from "../src/conversations.mjs";
 import { resolveAgentMode } from "../src/dispatcher.mjs";
 import { API_HEADER, isLoopbackHostname } from "../src/guard.mjs";
 import { runHook } from "../src/hook.mjs";
+import { NeedsInput, describeInstall, needsWriting, planInstall, writeInstall } from "../src/install.mjs";
 import { buildAgentPrompt } from "../src/prompt-builder.mjs";
 import { createProxyServer } from "../src/proxy.mjs";
 import { PromptStore, formatMarkdown } from "../src/store.mjs";
@@ -16,6 +18,7 @@ function printHelp() {
   console.log(`dev-prompt — 跨框架瀏覽器／手機畫面點選標註與 Agent 自動派送工具
 
 用法：
+  dev-prompt init [--start "<指令>"] [--port <埠號>]
   dev-prompt [目標網址] [選項]
   dev-prompt wait [--port 8787]
   dev-prompt prompt [--project <dir>|--out <檔案>]
@@ -41,6 +44,13 @@ function printHelp() {
                      指令裡寫 {port} 會換成自動挑的空埠號，不用另外指定目標網址
   -h, --help         顯示說明
 
+安裝到專案（init）：先列出要改的內容，同意才寫入
+  --start <cmd>      網站的啟動指令，埠號寫成 {port}；認不出專案時才需要
+  --port <number>    預覽的埠號；沒給就用專案原本的
+  --name <名稱>      launch.json 有好幾個預覽時，指定要加在哪一個
+  --dry-run          只列出要改的內容
+  --yes              不再詢問，直接寫入
+
 預覽平常只有這台電腦打得開。要用手機看，在工具列按「手機」再用手機掃條碼。`);
 }
 
@@ -49,7 +59,11 @@ function parseArgs(argv) {
     command: "serve",
     positionals: [],
     target: null,
-    port: 8787,
+    port: null,
+    start: null,
+    name: null,
+    dryRun: false,
+    yes: false,
     host: "127.0.0.1",
     out: null,
     project: null,
@@ -60,7 +74,7 @@ function parseArgs(argv) {
   };
 
   const raw = [...argv];
-  if (raw[0] && ["list", "prompt", "done", "clear", "wait", "hook"].includes(raw[0])) {
+  if (raw[0] && ["list", "prompt", "done", "clear", "wait", "hook", "init"].includes(raw[0])) {
     args.command = raw.shift();
   }
 
@@ -84,6 +98,14 @@ function parseArgs(argv) {
       args.agentArgs = String(raw[++i] || "")
         .split(/\s+/)
         .filter(Boolean);
+    } else if (token === "--start") {
+      args.start = raw[++i];
+    } else if (token === "--name") {
+      args.name = raw[++i];
+    } else if (token === "--dry-run") {
+      args.dryRun = true;
+    } else if (token === "--yes") {
+      args.yes = true;
     } else if (token === "--exec") {
       args.exec = raw[++i];
     } else if (!token.startsWith("-")) {
@@ -158,6 +180,40 @@ function runWait(port) {
   });
 }
 
+async function runInit(args) {
+  const dir = resolveProjectDir(args);
+  let steps;
+  try {
+    steps = planInstall(dir, { start: args.start, port: args.port, name: args.name });
+  } catch (err) {
+    if (!(err instanceof NeedsInput)) {
+      throw err;
+    }
+    console.error(`${err.message}\n還沒寫入任何檔案。`);
+    return 1;
+  }
+
+  console.log(`專案：${dir}\n\n${describeInstall(steps)}\n`);
+  if (!steps.some(needsWriting)) {
+    console.log(steps.some((step) => step.paste) ? "其他檔案都不用改。" : "都裝好了，不用再改。");
+    return 0;
+  }
+
+  let agreed = args.yes && !args.dryRun;
+  if (!agreed && !args.dryRun && process.stdin.isTTY && process.stdout.isTTY) {
+    const ask = createInterface({ input: process.stdin, output: process.stdout });
+    agreed = /^y(es)?$/i.test((await ask.question("要寫入嗎？(y/N) ")).trim());
+    ask.close();
+  }
+  if (!agreed) {
+    console.log("還沒寫入任何檔案。同意的話，加上 --yes 再執行一次。");
+    return 0;
+  }
+  writeInstall(dir, steps);
+  console.log("寫好了。請開一個新的 Claude 對話，講一句話，再打開預覽。");
+  return 0;
+}
+
 async function main() {
   let args;
   try {
@@ -176,6 +232,17 @@ async function main() {
     // Anything but a delivered batch must exit 0: other codes would disturb the conversation.
     process.exit(await runHook().catch(() => 0));
   }
+
+  if (args.port !== null && !(Number.isInteger(args.port) && args.port > 0 && args.port <= 65535)) {
+    console.error(`埠號不正確：${args.port}`);
+    process.exit(1);
+  }
+
+  if (args.command === "init") {
+    process.exitCode = await runInit(args);
+    return;
+  }
+  args.port ??= 8787;
 
   if (args.command === "wait") {
     runWait(args.port);
@@ -208,10 +275,6 @@ async function main() {
     return;
   }
 
-  if (!Number.isInteger(args.port) || args.port <= 0 || args.port > 65535) {
-    console.error(`埠號不正確：${args.port}`);
-    process.exit(1);
-  }
   if (!isLoopbackHostname(args.host)) {
     console.error("--host 只能是這台電腦（127.0.0.1）。要用手機看，請在工具列按「手機」。");
     process.exit(1);
