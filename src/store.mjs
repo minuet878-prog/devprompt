@@ -4,8 +4,9 @@ import path from "node:path";
 
 const MAX_PROMPT_LENGTH = 2000;
 const MAX_FIELD_LENGTH = 500;
-// open → processing once sent to an agent, so a later send skips it → done.
-export const STATUSES = ["open", "processing", "done"];
+// open → queued once sent, so a later send skips it → processing once a conversation
+// has it → done.
+export const STATUSES = ["open", "queued", "processing", "done"];
 
 export function formatTimestamp(date = new Date()) {
   const pad = (n) => String(n).padStart(2, "0");
@@ -99,7 +100,7 @@ export class PromptStore {
 
   updateStatus(id, status, resolution = "") {
     if (!STATUSES.includes(status)) {
-      throw new Error("狀態只能是 open、processing 或 done");
+      throw new Error("狀態只能是 open、queued、processing 或 done");
     }
     const items = this.load();
     let updated = null;
@@ -143,13 +144,15 @@ export class PromptStore {
   // open and unsent, so they stay; with nothing processing (the agent read the
   // file itself), every open item counts.
   markDone(idOrAll, resolution = "") {
+    const wanted = Array.isArray(idOrAll) ? idOrAll : [idOrAll];
+    const all = wanted.includes("all");
     const items = this.load();
     const anyProcessing = items.some((item) => item.status === "processing");
     const finishes = (item) =>
       anyProcessing ? item.status === "processing" : item.status !== "done";
     let count = 0;
     for (const item of items) {
-      if (idOrAll === "all" ? finishes(item) : item.id === idOrAll) {
+      if (all ? finishes(item) : wanted.includes(item.id)) {
         item.status = "done";
         if (resolution) {
           item.resolution = cleanText(resolution, 500);
@@ -193,7 +196,8 @@ export function formatMarkdown(items) {
             : "";
         const targetText = item.text ? `「${item.text}」` : "";
         const attrs = item.attributes ? `\n   - 屬性：\`${item.attributes}\`` : "";
-        const processing = item.status === "processing" ? " · 處理中" : "";
+        const processing =
+          { queued: " · 排隊中", processing: " · 處理中" }[item.status] || "";
         return [
           `${idx + 1}. **${item.url || "/"}**（${device}${size ? ` ${size}` : ""}${processing}） \`#${item.id}\``,
           `   - 元件：\`${item.selector || `<${item.tag || "element"}>`}\` ${targetText}`.trimEnd() +

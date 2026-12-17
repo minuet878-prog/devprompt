@@ -8,6 +8,9 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 import { AgentDispatcher } from "./dispatcher.mjs";
+import { hasApiHeader, isLocalHost, isLoopbackHostname, refuseApiRequest } from "./guard.mjs";
+import { PhoneAccess, stripPhoneCookie } from "./phone.mjs";
+import { qrToSvg } from "./qr.mjs";
 import { formatMarkdown } from "./store.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -162,37 +165,47 @@ export function rewriteSetCookie(cookieHeader) {
   return rewriteOne(cookieHeader);
 }
 
-function rewriteLocation(location, targetOrigin, proxyHost) {
-  if (!location || !proxyHost) {
+function rewriteLocation(location, ownOrigins, visitorHost) {
+  if (!location || !visitorHost) {
     return location;
   }
-  if (location.startsWith(targetOrigin)) {
-    return `http://${proxyHost}${location.slice(targetOrigin.length)}`;
+  for (const origin of ownOrigins) {
+    if (location === origin || location.startsWith(`${origin}/`)) {
+      return `http://${visitorHost}${location.slice(origin.length)}`;
+    }
   }
   return location;
 }
 
-function rewriteUpstreamHeaders(reqHeaders, targetUrl) {
+// A site on this computer is told the address the person really uses, so the links it
+// builds work. A phone's address is swapped for the computer's, which the site allows.
+// A site elsewhere only answers to its own name.
+function rewriteUpstreamHeaders(reqHeaders, targetUrl, publicHost) {
   const headers = {};
-  const proxyHost = reqHeaders.host || "";
+  const visitorHost = reqHeaders.host || "";
+  const upstreamHost = publicHost || targetUrl.host;
+  const upstreamOrigin = publicHost ? `http://${publicHost}` : targetUrl.origin;
   for (const [key, value] of Object.entries(reqHeaders)) {
     const lower = key.toLowerCase();
     if (HOP_BY_HOP_HEADERS.has(lower) || value === undefined) {
       continue;
     }
-    if (lower === "host") {
-      headers.host = targetUrl.host;
+    if (lower === "cookie") {
+      const cookie = stripPhoneCookie(value);
+      if (cookie) {
+        headers.cookie = cookie;
+      }
       continue;
     }
-    if (lower === "origin" && typeof value === "string" && proxyHost && value.includes(proxyHost)) {
-      headers.origin = targetUrl.origin;
+    if (lower === "origin" && value === `http://${visitorHost}`) {
+      headers.origin = upstreamOrigin;
       continue;
     }
-    if (lower === "referer" && typeof value === "string" && proxyHost) {
+    if (lower === "referer") {
       try {
         const refUrl = new URL(value);
-        if (refUrl.host === proxyHost) {
-          headers.referer = `${targetUrl.origin}${refUrl.pathname}${refUrl.search}`;
+        if (refUrl.host === visitorHost) {
+          headers.referer = `${upstreamOrigin}${refUrl.pathname}${refUrl.search}`;
           continue;
         }
       } catch {
@@ -201,8 +214,54 @@ function rewriteUpstreamHeaders(reqHeaders, targetUrl) {
     }
     headers[lower] = value;
   }
-  headers.host = targetUrl.host;
+  headers.host = upstreamHost;
   return headers;
+}
+
+// What a phone sees before it is paired. It carries nothing from the website.
+// The script trades the code after # for a cookie, then opens the page.
+const PAIR_PAGE = String.raw`<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dev-prompt</title>
+<style>
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 1.5rem; box-sizing: border-box; font: 1.25rem/1.6 -apple-system, "Noto Sans TC", sans-serif; color: #162235; background: #fff; text-align: center; text-wrap: balance; }
+</style>
+</head>
+<body>
+<p id="note" hidden>請在電腦上按「手機」，再掃一次條碼</p>
+<script>
+(async () => {
+  const [, code, path] = /^#([\w-]+)(\/.*)?$/.exec(location.hash) || [];
+  history.replaceState(null, "", location.pathname);
+  if (code) {
+    const res = await fetch("/__dev-prompt__/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Dev-Prompt": "1" },
+      body: JSON.stringify({ code }),
+    }).catch(() => null);
+    if (res && res.ok) {
+      location.replace(path || "/");
+      return;
+    }
+  }
+  document.getElementById("note").hidden = false;
+})();
+</script>
+</body>
+</html>`;
+
+function sendPairPage(res, status) {
+  const body = Buffer.from(PAIR_PAGE, "utf8");
+  res.writeHead(status, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Length": String(body.length),
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+  });
+  res.end(body);
 }
 
 async function handleInternalRoute(
@@ -211,9 +270,45 @@ async function handleInternalRoute(
   pathname,
   store,
   dispatcher,
-  targetOrigin,
+  phone,
+  fromPhone,
+  siteUrl,
   overlayPath
 ) {
+  const refused = refuseApiRequest(req);
+  if (refused || (pathname !== "/__dev-prompt__/overlay.js" && !hasApiHeader(req))) {
+    sendJson(res, 403, { error: "只接受這個預覽送來的要求" });
+    return true;
+  }
+
+  // Agents are told the address the person sees, not the hidden one behind it.
+  dispatcher.targetUrl = siteUrl;
+
+  if (pathname === "/__dev-prompt__/phone") {
+    if (fromPhone) {
+      sendJson(res, 403, { error: "只有電腦能開放手機" });
+      return true;
+    }
+    if (req.method === "POST") {
+      try {
+        const raw = await readRequestBody(req);
+        const body = raw.length ? JSON.parse(raw.toString("utf8")) : {};
+        await phone.open(req.socket.localPort);
+        sendJson(res, 200, { open: true, qr: qrToSvg(phone.newPairingUrl(body.path)) });
+      } catch (err) {
+        sendJson(res, err.statusCode || 500, { error: err.message });
+      }
+      return true;
+    }
+    if (req.method === "DELETE") {
+      phone.close();
+      sendJson(res, 200, { open: false });
+      return true;
+    }
+    sendJson(res, 405, { error: "不支援的方法" });
+    return true;
+  }
+
   if (pathname === "/__dev-prompt__/overlay.js" && req.method === "GET") {
     const source = fs.readFileSync(overlayPath);
     res.writeHead(200, {
@@ -258,7 +353,7 @@ async function handleInternalRoute(
     try {
       const raw = await readRequestBody(req);
       const body = raw.length ? JSON.parse(raw.toString("utf8")) : {};
-      const result = dispatcher.dispatch(body.item_ids || null);
+      const result = dispatcher.dispatch(body.item_ids || null, body.to || null);
       sendJson(res, 202, result);
     } catch (err) {
       sendJson(res, err.statusCode || 400, { error: err.message || "無法送給 Agent" });
@@ -297,6 +392,7 @@ async function handleInternalRoute(
       sendJson(res, 200, {
         items: store.load(),
         ...dispatcher.getStatus(),
+        phone: { allowed: !fromPhone, open: phone.isOpen },
       });
       return true;
     }
@@ -304,7 +400,7 @@ async function handleInternalRoute(
       try {
         const raw = await readRequestBody(req);
         const body = JSON.parse(raw.toString("utf8"));
-        const item = store.add({ ...body, target: targetOrigin });
+        const item = store.add({ ...body, target: siteUrl });
         sendJson(res, 201, { item });
       } catch (err) {
         sendJson(res, 400, { error: err.message || "請送出有效的 JSON 資料" });
@@ -362,15 +458,18 @@ export function createProxyServer({
   target,
   store,
   dispatcher = null,
+  conversations = null,
   projectDir = process.cwd(),
   agent = "auto",
   agentArgs = [],
   overlayPath = DEFAULT_OVERLAY_PATH,
+  phoneOptions = {},
 }) {
   const targetUrl = new URL(target);
   const isHttps = targetUrl.protocol === "https:";
   const transport = isHttps ? https : http;
   const upstreamPort = targetUrl.port ? Number(targetUrl.port) : isHttps ? 443 : 80;
+  const targetIsLocal = !isHttps && isLoopbackHostname(targetUrl.hostname);
   const activeDispatcher =
     dispatcher ||
     new AgentDispatcher({
@@ -379,10 +478,64 @@ export function createProxyServer({
       targetUrl: targetUrl.origin,
       agent,
       agentArgs,
+      conversations,
     });
 
-  const server = http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  // The address to tell the website about, or null to use the website's own.
+  const publicHostFor = (req) => {
+    if (!targetIsLocal) {
+      return null;
+    }
+    return isPhone(req) ? `127.0.0.1:${req.socket.localPort}` : req.headers.host;
+  };
+  const isPhone = (req) => phone.isOpen && req.socket.localAddress === phone.address;
+
+  // Decides who gets in, before anything of the website is sent.
+  const admit = (req) => {
+    if (!isPhone(req)) {
+      return { allowed: isLocalHost(req.headers.host, req.socket.localPort) };
+    }
+    if (req.headers.host !== `${phone.address}:${phone.port}`) {
+      return { allowed: false };
+    }
+    const cookie = phone.check(req.headers.cookie);
+    return { allowed: cookie !== null, needsPairing: cookie === null, cookie };
+  };
+
+  const onRequest = async (req, res) => {
+    const reqUrl = new URL(req.url || "/", "http://preview");
+    const entry = admit(req);
+    const fromPhone = isPhone(req);
+    if (fromPhone && reqUrl.pathname === "/__dev-prompt__/pair") {
+      if (req.method === "POST" && !refuseApiRequest(req) && hasApiHeader(req)) {
+        const raw = await readRequestBody(req, 1024).catch(() => Buffer.alloc(0));
+        let code = "";
+        try {
+          code = JSON.parse(raw.toString("utf8")).code;
+        } catch {
+          // Treated as a wrong code below.
+        }
+        // A phone already paired keeps its cookie; scanning again just lets it in.
+        const cookie = entry.allowed ? entry.cookie : phone.pair(code);
+        if (cookie) {
+          res.setHeader("Set-Cookie", cookie);
+        }
+        sendJson(res, cookie === null ? 403 : 200, { paired: cookie !== null });
+        return;
+      }
+      sendPairPage(res, 200);
+      return;
+    }
+    if (entry.needsPairing) {
+      sendPairPage(res, 403);
+      return;
+    }
+    if (!entry.allowed) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Forbidden");
+      return;
+    }
+
     if (reqUrl.pathname.startsWith("/__dev-prompt__/")) {
       const handled = await handleInternalRoute(
         req,
@@ -390,7 +543,9 @@ export function createProxyServer({
         reqUrl.pathname,
         store,
         activeDispatcher,
-        targetUrl.origin,
+        phone,
+        fromPhone,
+        targetIsLocal ? `http://${publicHostFor(req)}` : targetUrl.origin,
         overlayPath
       );
       if (handled) {
@@ -398,6 +553,7 @@ export function createProxyServer({
       }
     }
 
+    const publicHost = publicHostFor(req);
     const upstreamPath = `${reqUrl.pathname}${reqUrl.search}`;
     const proxyReq = transport.request(
       {
@@ -405,7 +561,7 @@ export function createProxyServer({
         port: upstreamPort,
         method: req.method,
         path: upstreamPath,
-        headers: rewriteUpstreamHeaders(req.headers, targetUrl),
+        headers: rewriteUpstreamHeaders(req.headers, targetUrl, publicHost),
       },
       (upstreamRes) => {
         const headers = {};
@@ -420,12 +576,15 @@ export function createProxyServer({
         if (headers.location) {
           headers.location = rewriteLocation(
             headers.location,
-            targetUrl.origin,
+            publicHost ? [targetUrl.origin, `http://${publicHost}`] : [targetUrl.origin],
             req.headers.host || ""
           );
         }
         if (headers["set-cookie"]) {
           headers["set-cookie"] = rewriteSetCookie(headers["set-cookie"]);
+        }
+        if (entry.cookie) {
+          headers["set-cookie"] = [...(headers["set-cookie"] || []), entry.cookie];
         }
 
         const contentType = String(headers["content-type"] || "").toLowerCase();
@@ -479,9 +638,13 @@ export function createProxyServer({
     });
 
     req.pipe(proxyReq);
-  });
+  };
 
-  server.on("upgrade", (req, socket, head) => {
+  const onUpgrade = (req, socket, head) => {
+    if (!admit(req).allowed) {
+      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      return;
+    }
     const upstreamSocket = isHttps
       ? tls.connect({
           host: targetUrl.hostname,
@@ -491,7 +654,7 @@ export function createProxyServer({
       : net.connect({ host: targetUrl.hostname, port: upstreamPort });
 
     upstreamSocket.on("connect", () => {
-      const headers = rewriteUpstreamHeaders(req.headers, targetUrl);
+      const headers = rewriteUpstreamHeaders(req.headers, targetUrl, publicHostFor(req));
       headers.connection = req.headers.connection || "Upgrade";
       headers.upgrade = req.headers.upgrade || "websocket";
       const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
@@ -518,7 +681,17 @@ export function createProxyServer({
     };
     upstreamSocket.on("error", cleanup);
     socket.on("error", cleanup);
-  });
+  };
 
+  const phone = new PhoneAccess({ ...phoneOptions, handler: onRequest, onUpgrade });
+  const server = http.createServer(onRequest);
+  server.on("upgrade", onUpgrade);
+  server.phone = phone;
+  server.on("close", () => phone.close());
+  // For closing the preview: cuts phones off and puts unsent batches back.
+  server.release = () => {
+    phone.close();
+    activeDispatcher.close();
+  };
   return server;
 }

@@ -7,6 +7,15 @@
   const apiBase = scriptEl.dataset.apiBase || "/__dev-prompt__/items/";
   const rootBase = apiBase.replace(/items\/?$/, "");
 
+  // The header is what tells our own requests from another site's.
+  function api(url, options = {}) {
+    return fetch(url, {
+      credentials: "same-origin",
+      ...options,
+      headers: { ...options.headers, "X-Dev-Prompt": "1" },
+    });
+  }
+
   const host = document.createElement("div");
   host.id = "dev-prompt-host";
   host.setAttribute("data-dev-prompt-ignore", "true");
@@ -354,6 +363,63 @@
         text-align: center;
         box-shadow: 0 0.5rem 1.25rem rgba(0, 0, 0, 0.25);
       }
+      .dp-btn-on {
+        background: #2563eb;
+        color: #ffffff;
+      }
+      .dp-note {
+        position: fixed;
+        left: 50%;
+        bottom: calc(env(safe-area-inset-bottom, 0px) + 8.75rem);
+        transform: translateX(-50%);
+        z-index: 2147483639;
+        max-width: calc(100vw - 1.5rem);
+        padding: 0.65rem 1.1rem;
+        border: 0;
+        border-radius: 0.75rem;
+        background: #162235;
+        color: #ffffff;
+        font-size: 1rem;
+        line-height: 1.4;
+        text-align: center;
+        box-shadow: 0 0.5rem 1.25rem rgba(0, 0, 0, 0.25);
+      }
+      button.dp-note {
+        min-height: 2.75rem;
+        background: #166534;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .dp-send-to {
+        display: flex;
+        align-items: center;
+        gap: 0.25rem;
+        margin: 0.65rem 0;
+        font-size: 0.95rem;
+      }
+      .dp-send-to select {
+        flex: 1;
+        min-width: 0;
+        min-height: 2.5rem;
+        padding: 0.25rem 0.5rem;
+        border: 1px solid #cbd5e1;
+        border-radius: 0.5rem;
+        background: #ffffff;
+        color: inherit;
+        font: inherit;
+        text-overflow: ellipsis;
+      }
+      .dp-qr {
+        display: block;
+        width: min(16rem, 70vw);
+        height: auto;
+        margin: 0.75rem auto;
+        background: #ffffff;
+      }
+      .dp-phone-text {
+        margin: 0.75rem 0;
+        text-align: center;
+      }
     </style>
 
     <div class="dp-highlight" hidden>
@@ -368,6 +434,7 @@
     <div class="dp-dock" aria-label="dev-prompt 開發標註工具">
       <button type="button" class="dp-btn dp-btn-primary" data-action="start-pick">點選標註</button>
       <button type="button" class="dp-btn dp-btn-secondary" data-action="open-drawer">清單 (<span data-count>0</span>)</button>
+      <button type="button" class="dp-btn dp-btn-secondary" data-action="open-phone" hidden>手機</button>
       <button type="button" class="dp-btn dp-btn-ghost" data-action="minimize" aria-label="暫時收合">收合</button>
     </div>
 
@@ -385,6 +452,7 @@
         </div>
         <textarea class="dp-textarea" data-prompt-input placeholder="輸入想怎麼改（例如：這顆按鈕字太小、跟上面間距拉開一點）"></textarea>
         <p class="dp-error" data-sheet-error hidden></p>
+        <label class="dp-send-to" data-send-to hidden>送給：<select></select></label>
         <div class="dp-row">
           <button type="button" class="dp-btn dp-btn-surface" data-action="close-sheet">取消</button>
           <div class="dp-actions">
@@ -402,6 +470,7 @@
           <button type="button" class="dp-btn dp-btn-surface" data-action="close-drawer">關閉</button>
         </div>
         <div class="dp-status-card" data-status-card hidden></div>
+        <label class="dp-send-to" data-send-to hidden>送給：<select></select></label>
         <div class="dp-row">
           <button type="button" class="dp-btn dp-btn-primary" data-action="dispatch-all">整理並送給 Agent</button>
           <div class="dp-actions">
@@ -413,6 +482,22 @@
       </div>
     </div>
 
+    <div class="dp-sheet-wrap" data-phone-wrap hidden>
+      <div class="dp-sheet" role="dialog" aria-modal="true" aria-label="用手機掃描">
+        <div class="dp-row">
+          <h2 class="dp-title">用手機掃描</h2>
+          <button type="button" class="dp-btn dp-btn-surface" data-action="hide-phone">關閉</button>
+        </div>
+        <svg class="dp-qr" role="img" aria-label="條碼"><path fill="#000000"></path></svg>
+        <p class="dp-phone-text" data-phone-text role="status"></p>
+        <div class="dp-row">
+          <button type="button" class="dp-btn dp-btn-surface" data-action="close-phone">關閉手機連線</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="dp-note" data-note hidden role="status"></div>
+    <button type="button" class="dp-note" data-action="reload" hidden>改好了，按這裡看新畫面</button>
     <div class="dp-toast" hidden role="status"></div>
   `;
 
@@ -437,14 +522,29 @@
   const countEl = shadow.querySelector("[data-count]");
   const listEl = shadow.querySelector("[data-list]");
   const toastEl = shadow.querySelector(".dp-toast");
+  const noteEl = shadow.querySelector("[data-note]");
+  const reloadNote = shadow.querySelector('[data-action="reload"]');
+  const sendToEls = [...shadow.querySelectorAll("[data-send-to]")];
+  const phoneBtn = shadow.querySelector('[data-action="open-phone"]');
+  const phoneWrap = shadow.querySelector("[data-phone-wrap]");
+  const phoneQr = shadow.querySelector(".dp-qr");
+  const phoneText = shadow.querySelector("[data-phone-text]");
+  const closePhoneBtn = shadow.querySelector('[data-action="close-phone"]');
 
   let picking = false;
-  // On from 點選標註 until 結束標註 or Esc: each saved or cancelled note goes back to picking.
+  // On from 點選標註 until 結束標註, Esc or a direct send: each saved or cancelled note
+  // goes back to picking.
   let annotating = false;
   let selectedEl = null;
   let items = [];
   let doneOpen = false;
   let dispatchInfo = { job: { status: "idle" }, dispatch_mode: "auto", has_waiter: false };
+  let conversations = [];
+  let targetId = null;
+  // Set once the person picks a conversation themselves; until then the server decides.
+  let chosenId = null;
+  // Something sent earlier has been finished since this page was loaded.
+  let finished = false;
   let toastTimer = null;
   let pollTimer = null;
 
@@ -452,8 +552,10 @@
     toastEl.textContent = message;
     toastEl.hidden = false;
     clearTimeout(toastTimer);
+    renderNote();
     toastTimer = setTimeout(() => {
       toastEl.hidden = true;
+      renderNote();
     }, 3200);
   }
 
@@ -590,6 +692,8 @@
     if (event.key === "Escape") {
       if (picking) {
         endAnnotating();
+      } else if (!phoneWrap.hidden) {
+        hidePhonePanel();
       } else if (!sheetWrap.hidden) {
         closeSheet();
       } else if (!drawerWrap.hidden) {
@@ -619,6 +723,7 @@
     sheetWrap.hidden = false;
     document.addEventListener("keydown", onKeyDown, true);
     setTimeout(() => promptInput.focus(), 50);
+    fetchItems(); // Show who this would go to as of now.
   }
 
   function closeSheet() {
@@ -646,6 +751,50 @@
       : `整理並送給 Agent${openCount > 0 ? ` (${openCount})` : ""}`;
   }
 
+  // Where the sent annotations stand, in one line; empty when there is nothing to say.
+  function progressText() {
+    const { status } = dispatchInfo.job;
+    if (items.some((item) => statusOf(item) === "queued")) {
+      return conversations.length ? "排隊中" : "還沒有對話收到，到 Claude 講一句話就會開始";
+    }
+    if (items.some((item) => statusOf(item) === "processing")) {
+      if (status === "stopped") {
+        return "AI 停下來了，請看 Claude 的對話";
+      }
+      if (status === "handed_off") {
+        return "AI 正在改";
+      }
+    }
+    return "";
+  }
+
+  function renderNote() {
+    const text = progressText();
+    const covered =
+      annotating || !sheetWrap.hidden || !drawerWrap.hidden || !phoneWrap.hidden || !toastEl.hidden;
+    if (noteEl.textContent !== text) {
+      noteEl.textContent = text;
+    }
+    noteEl.hidden = covered || !text || dock.hidden;
+    reloadNote.hidden = covered || Boolean(text) || !finished;
+  }
+
+  function renderSendTo() {
+    const current = conversations.some((entry) => entry.id === chosenId) ? chosenId : targetId;
+    for (const label of sendToEls) {
+      label.hidden = !conversations.length;
+      const select = label.querySelector("select");
+      const wanted = conversations.map((entry) => `${entry.id} ${entry.title}`).join("\n");
+      if (select.dataset.shown !== wanted) {
+        select.dataset.shown = wanted;
+        select.replaceChildren(
+          ...conversations.map((entry) => new Option(entry.title || entry.id.slice(0, 8), entry.id))
+        );
+      }
+      select.value = current || "";
+    }
+  }
+
   function renderStatusCard() {
     const job = dispatchInfo.job;
     if (!job || job.status === "idle") {
@@ -667,25 +816,19 @@
       return;
     }
 
-    // Queued and handed off mean nothing has changed yet, so neither offers a reload.
-    if (job.status === "queued" || job.status === "handed_off") {
+    if (["queued", "handed_off", "stopped"].includes(job.status)) {
+      const text = progressText();
+      statusCard.hidden = !text;
       statusCard.className = "dp-status-card dp-status-running";
-      title.textContent =
-        job.status === "queued" ? "已排隊，等 Agent 對話來拿" : "已送到你開著的 Agent 對話";
+      title.textContent = text;
       header.append(title);
       statusCard.append(header);
-      if (job.summary) {
-        const p = document.createElement("p");
-        p.className = "dp-status-summary";
-        p.textContent = job.summary;
-        statusCard.append(p);
-      }
       return;
     }
 
     if (job.status === "done") {
       statusCard.className = "dp-status-card dp-status-done";
-      title.textContent = "Agent 已修改完成！";
+      title.textContent = "改好了";
       const reloadBtn = document.createElement("button");
       reloadBtn.type = "button";
       reloadBtn.className = "dp-btn dp-btn-success";
@@ -714,36 +857,54 @@
     }
   }
 
-  function schedulePollIfRunning() {
+  // Always on, so a phone and a computer showing the same page both learn of a change.
+  function schedulePoll() {
     clearTimeout(pollTimer);
-    const status = dispatchInfo.job && dispatchInfo.job.status;
-    const jobActive = status === "running" || status === "queued";
-    // Items sent to a conversation stay 處理中 until it runs `dev-prompt done`; keep checking.
-    const hasProcessing = items.some((item) => statusOf(item) === "processing");
-    if (jobActive || hasProcessing) {
-      pollTimer = setTimeout(async () => {
+    const { status } = dispatchInfo.job;
+    const waiting = status === "running" || items.some((item) => statusOf(item) === "queued");
+    const working = items.some((item) => statusOf(item) === "processing");
+    pollTimer = setTimeout(
+      async () => {
         const prevStatus = dispatchInfo.job.status;
-        await fetchItems();
+        if (!document.hidden) {
+          await fetchItems();
+        }
         if (prevStatus === "running" && dispatchInfo.job.status === "done") {
           showToast("Agent 已改好！點開清單或直接重新整理看結果");
         } else if (prevStatus === "running" && dispatchInfo.job.status === "error") {
           showToast("Agent 執行失敗，請打開清單查看原因");
-        } else if (prevStatus === "queued" && dispatchInfo.job.status === "handed_off") {
-          showToast("Agent 對話已經收到了");
+        } else if (prevStatus !== "error" && dispatchInfo.job.status === "error") {
+          showToast("送給 Agent 失敗");
         }
-        schedulePollIfRunning();
-      }, jobActive ? 1500 : 4000);
-    }
+        schedulePoll();
+      },
+      waiting ? 1000 : working ? 2000 : 5000
+    );
   }
 
   async function fetchItems() {
     try {
-      const res = await fetch(apiBase, { credentials: "same-origin" });
+      const res = await api(apiBase);
       if (!res.ok) {
         return;
       }
       const data = await res.json();
+      const before = new Map(items.map((item) => [item.id, statusOf(item)]));
       items = Array.isArray(data.items) ? data.items : [];
+      if (
+        items.some(
+          (item) =>
+            statusOf(item) === "done" && ["queued", "processing"].includes(before.get(item.id))
+        )
+      ) {
+        finished = true;
+      }
+      conversations = Array.isArray(data.conversations) ? data.conversations : [];
+      targetId = data.target_id || null;
+      if (data.phone) {
+        phoneBtn.hidden = !data.phone.allowed;
+        showPhoneState(data.phone.open);
+      }
       if (data.job) {
         dispatchInfo = {
           job: data.job,
@@ -752,7 +913,9 @@
         };
       }
       updateCount();
+      renderSendTo();
       renderStatusCard();
+      renderNote();
       if (!drawerWrap.hidden) {
         renderDrawer();
       }
@@ -763,11 +926,13 @@
 
   async function dispatchToAgent(itemIds = null) {
     try {
-      const res = await fetch(`${rootBase}dispatch/`, {
+      const res = await api(`${rootBase}dispatch/`, {
         method: "POST",
-        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(itemIds ? { item_ids: itemIds } : {}),
+        body: JSON.stringify({
+          ...(itemIds ? { item_ids: itemIds } : {}),
+          ...(chosenId ? { to: chosenId } : {}),
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -777,18 +942,62 @@
       dispatchInfo.job = data.job;
       // The sent items are now 處理中 on the server; pull them so the list and count follow.
       await fetchItems();
-      schedulePollIfRunning();
-      if (data.job.status === "handed_off") {
-        showToast("已整理成 Prompt 並送給 Agent！");
-      } else if (data.job.status === "queued") {
-        showToast("已排隊，Agent 對話一開始等就會收到");
-      } else {
+      schedulePoll();
+      // For a conversation the note above the toolbar keeps saying where things stand.
+      if (data.job.status === "running") {
         showToast("已整理成 Prompt，Agent 開始修改中…");
       }
       return true;
     } catch {
       showToast("連不到 dev-prompt 代理伺服器");
       return false;
+    }
+  }
+
+  function showPhoneState(open) {
+    phoneBtn.classList.toggle("dp-btn-on", open);
+    phoneBtn.setAttribute("aria-pressed", String(open));
+    closePhoneBtn.hidden = !open;
+  }
+
+  async function openPhone() {
+    try {
+      const res = await api(`${rootBase}phone`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: `${window.location.pathname}${window.location.search}` }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        phoneQr.setAttribute("viewBox", `0 0 ${data.qr.size} ${data.qr.size}`);
+        phoneQr.querySelector("path").setAttribute("d", data.qr.path);
+      }
+      phoneQr.toggleAttribute("hidden", !res.ok);
+      phoneText.textContent = res.ok ? "手機要連同一個 Wi-Fi" : data.error;
+      showPhoneState(res.ok);
+      phoneWrap.hidden = false;
+      document.addEventListener("keydown", onKeyDown, true);
+      renderNote();
+    } catch {
+      showToast("連不到 dev-prompt 代理伺服器");
+    }
+  }
+
+  function hidePhonePanel() {
+    phoneWrap.hidden = true;
+    document.removeEventListener("keydown", onKeyDown, true);
+    renderNote();
+  }
+
+  async function closePhone() {
+    try {
+      const res = await api(`${rootBase}phone`, { method: "DELETE" });
+      if (res.ok) {
+        showPhoneState(false);
+        hidePhonePanel();
+      }
+    } catch {
+      showToast("連不到 dev-prompt 代理伺服器");
     }
   }
 
@@ -825,9 +1034,8 @@
       prompt,
     };
     try {
-      const res = await fetch(apiBase, {
+      const res = await api(apiBase, {
         method: "POST",
-        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
@@ -839,6 +1047,10 @@
       }
       items.push(data.item);
       updateCount();
+      if (sendImmediately) {
+        // Sending right away means the person is done picking; show how it goes instead.
+        annotating = false;
+      }
       closeSheet();
       if (sendImmediately) {
         const ok = await dispatchToAgent([data.item.id]);
@@ -861,9 +1073,8 @@
 
   async function setItemStatus(item, nextStatus) {
     try {
-      const res = await fetch(`${apiBase}${encodeURIComponent(item.id)}/`, {
+      const res = await api(`${apiBase}${encodeURIComponent(item.id)}/`, {
         method: "PATCH",
-        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: nextStatus }),
       });
@@ -880,9 +1091,8 @@
 
   async function deleteItem(id) {
     try {
-      const res = await fetch(`${apiBase}${encodeURIComponent(id)}/`, {
+      const res = await api(`${apiBase}${encodeURIComponent(id)}/`, {
         method: "DELETE",
-        credentials: "same-origin",
       });
       if (res.ok) {
         items = items.filter((item) => item.id !== id);
@@ -896,9 +1106,8 @@
 
   async function clearAll() {
     try {
-      const res = await fetch(`${apiBase}clear/`, {
+      const res = await api(`${apiBase}clear/`, {
         method: "POST",
-        credentials: "same-origin",
       });
       if (res.ok) {
         items = [];
@@ -913,7 +1122,7 @@
 
   async function copyOrganizedPrompt() {
     try {
-      const res = await fetch(`${rootBase}prompt-preview/`, { credentials: "same-origin" });
+      const res = await api(`${rootBase}prompt-preview/`);
       if (!res.ok) {
         return;
       }
@@ -954,7 +1163,9 @@
     }
     const newestFirst = [...items].reverse();
     const openItems = newestFirst.filter((item) => statusOf(item) === "open");
-    const processingItems = newestFirst.filter((item) => statusOf(item) === "processing");
+    const processingItems = newestFirst.filter((item) =>
+      ["queued", "processing"].includes(statusOf(item))
+    );
     const doneItems = newestFirst.filter((item) => statusOf(item) === "done");
     if (!openItems.length) {
       const empty = document.createElement("p");
@@ -1000,6 +1211,7 @@
     const status = statusOf(item);
     const badgeLook = {
       open: ["dp-badge-open", "待處理"],
+      queued: ["dp-badge-processing", "排隊中"],
       processing: ["dp-badge-processing", "處理中"],
       done: ["dp-badge-done", "已處理"],
     }[status] || ["dp-badge-open", "待處理"];
@@ -1025,7 +1237,7 @@
     } else {
       actions.append(makeButton("完成", () => setItemStatus(item, "done")));
     }
-    if (status === "processing") {
+    if (status === "processing" || status === "queued") {
       // For when the agent never got to it: put it back so the next send includes it.
       actions.append(makeButton("退回", () => setItemStatus(item, "open")));
     }
@@ -1089,10 +1301,32 @@
       submitPrompt(true);
     } else if (action === "dispatch-all") {
       dispatchToAgent(null);
+    } else if (action === "open-phone") {
+      openPhone();
+    } else if (action === "hide-phone") {
+      hidePhonePanel();
+    } else if (action === "close-phone") {
+      closePhone();
+    } else if (action === "reload") {
+      window.location.reload();
     } else if (action === "copy-prompt") {
       copyOrganizedPrompt();
     } else if (action === "clear-all") {
       clearAll();
+    }
+    renderNote();
+  });
+
+  for (const label of sendToEls) {
+    label.querySelector("select").addEventListener("change", (event) => {
+      chosenId = event.target.value;
+      renderSendTo();
+    });
+  }
+
+  phoneWrap.addEventListener("click", (event) => {
+    if (event.target === phoneWrap) {
+      hidePhonePanel();
     }
   });
 
@@ -1115,5 +1349,10 @@
     }
   });
 
-  fetchItems().then(schedulePollIfRunning);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      fetchItems().then(schedulePoll);
+    }
+  });
+  fetchItems().then(schedulePoll);
 })();
